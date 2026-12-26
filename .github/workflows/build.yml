@@ -1,0 +1,67 @@
+# Every push is tested and built. What is on main can be downloaded from the release "latest", which is replaced each time.
+name: build
+on: push
+permissions:
+  contents: read
+jobs:
+  build:
+    # (more than one kind of machine: max archives must be the same on all of them)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, name: midz-windows-x64.exe, file: midz.exe, flags: -C target-feature=+crt-static }
+          - { os: ubuntu-latest, name: midz-linux-x64, file: midz }
+          - { os: ubuntu-24.04-arm, name: midz-linux-arm64, file: midz }
+          - { os: macos-latest, name: midz-mac-arm64, file: midz }
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTFLAGS: ${{ matrix.flags }}
+      CARGO_PROFILE_RELEASE_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # all commits, to count them
+      - run: echo "BUILD=$(git rev-list --count HEAD)" >> "$GITHUB_ENV"
+      - run: cargo test --release --locked -- --nocapture
+      - run: cargo build --release --locked && mkdir out && cp target/release/${{ matrix.file }} out/${{ matrix.name }}
+      # Does what was built work?
+      - run: |
+          (./out/${{ matrix.name }} || true) 2>&1 | head -1
+          ./out/${{ matrix.name }} a t.midz src/lib.rs README.md -m
+          ./out/${{ matrix.name }} x t.midz t
+          cmp t/lib.rs src/lib.rs
+          cmp t/README.md README.md
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: out/${{ matrix.name }}
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency: publish
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        with:
+          path: out
+          merge-multiple: true
+      - run: |
+          n=$(git rev-list --count HEAD)
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest out/* --target "$GITHUB_SHA" --title "Build $n" --notes "$(git log -1 --format='%s')
+
+          Built automatically from ${GITHUB_SHA::7}. On Linux and Mac: \`chmod +x\` it first."

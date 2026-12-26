@@ -148,7 +148,7 @@ fn run() -> Res<()> {
             with_bar(stream_work(&ix, &order), size(&ix, &order), |tick| stream(&ix, &mut *r, &order, threads, tick, |b| Ok(w.write_all(b)?)))?;
             w.flush()?;
         }
-        _ => return Err(USAGE.into()),
+        _ => return Err(format!("midz, build {}\n\n{USAGE}", option_env!("BUILD").unwrap_or("made at home")).into()),
     }
     Ok(())
 }
