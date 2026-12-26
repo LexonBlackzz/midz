@@ -14,6 +14,8 @@ use std::sync::{Arc, Condvar, Mutex};
 
 mod fast;
 
+/// Called from any thread with a number of raw bytes just dealt with.
+pub type Tick<'a> = &'a (dyn Fn(u64) + Sync);
 pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
 pub const MAGIC: &[u8; 4] = b"MIDZ"; // then '1' = small (context mixing), '2' = fast (LZMA2)
 pub const BLOCK: usize = 64; // default MiB of raw MIDI per block; bigger = smaller archive, less parallel
@@ -710,10 +712,15 @@ impl<'a> Codec<'a> {
         n
     }
     /// Code hist[p..p+u.len] (decoding: fill it in).
-    fn unit(&mut self, hist: &mut [u8], mut p: usize, u: Unit) -> Res<()> {
+    fn unit(&mut self, hist: &mut [u8], mut p: usize, u: Unit, tick: Tick) -> Res<()> {
         let end = p + u.len;
         self.midi.start(u.cont);
+        let mut told = p;
         while p < end {
+            if p - told >= 1 << 16 {
+                tick((p - told) as u64);
+                told = p;
+            }
             let ev = self.midi.f == F::Delta && self.midi.cur == 0;
             if ev && (self.long.m.len < 1024 || p & 1023 < 16) {
                 self.long.index(hist, p, true);
@@ -746,34 +753,36 @@ impl<'a> Codec<'a> {
             self.midi.step(b);
             if self.ac.over > 8 { return Err("truncated block".into()) }
         }
+        tick((end - told) as u64);
         Ok(())
     }
 }
-fn pack_block(raw: &mut [u8], units: &[Unit], fast: bool) -> Res<Vec<u8>> {
-    if fast { return fast::pack(raw, units) }
+fn pack_block(raw: &mut [u8], units: &[Unit], fast: bool, tick: Tick) -> Res<Vec<u8>> {
+    if fast { return fast::pack(raw, units, tick) }
     let mut out = vec![];
     {
         let mut c = Codec::new(Ac::enc(&mut out));
         let mut p = 0;
         for &u in units {
-            c.unit(raw, p, u)?;
+            c.unit(raw, p, u, tick)?;
             p += u.len;
         }
         c.ac.finish()?;
     }
     Ok(out)
 }
-fn unpack_block(comp: &[u8], units: &[Unit], want: u64, fast: bool) -> Res<Vec<u8>> {
+fn unpack_block(comp: &[u8], units: &[Unit], want: u64, fast: bool, tick: Tick) -> Res<Vec<u8>> {
     let len = units.iter().map(|u| u.len).sum();
     if fast {
         let raw = fast::unpack(comp, len)?;
+        tick(len as u64);
         return if hash(&raw) == want { Ok(raw) } else { Err("block checksum mismatch".into()) };
     }
     let mut raw = vec![0; len];
     let mut c = Codec::new(Ac::dec(comp));
     let mut p = 0;
     for &u in units {
-        c.unit(&mut raw, p, u)?;
+        c.unit(&mut raw, p, u, tick)?;
         p += u.len;
     }
     if hash(&raw) != want { return Err("block checksum mismatch".into()) }
@@ -893,6 +902,7 @@ struct Packer<'s> {
     first: usize, // first unit of the open block
     size: usize,
     send: &'s SyncSender<(usize, Vec<u8>, Vec<Unit>)>,
+    tick: Tick<'s>,
 }
 impl Packer<'_> {
     fn add(&mut self, b: &[u8], cont: bool) -> Res<()> {
@@ -905,6 +915,8 @@ impl Packer<'_> {
             if !self.raw.is_empty() && self.raw.len() + b.len() > self.size { self.flush()? }
             self.raw.extend_from_slice(b);
             self.ix.units.push(Unit { len: b.len(), cont });
+        } else {
+            (self.tick)(b.len() as u64);
         }
         self.ix.files.last_mut().unwrap().1.push(id);
         Ok(())
@@ -942,8 +954,8 @@ impl Packer<'_> {
         }
     }
 }
-/// Compress `files` (name, reader). The archive is small, so it is built in memory and the index goes first.
-pub fn pack(files: Vec<(String, Box<dyn Read + '_>)>, out: &mut dyn Write, size: usize, threads: usize, fast: bool) -> Res<Index> {
+/// Compress `files` (name, reader). `tick` adds up to their total size. The archive is small, so it is built in memory and the index goes first.
+pub fn pack(files: Vec<(String, Box<dyn Read + '_>)>, out: &mut dyn Write, size: usize, threads: usize, fast: bool, tick: Tick) -> Res<Index> {
     let (send, recv) = sync_channel::<(usize, Vec<u8>, Vec<Unit>)>(1);
     let recv = Mutex::new(recv);
     let done = Mutex::new(BTreeMap::new());
@@ -952,12 +964,12 @@ pub fn pack(files: Vec<(String, Box<dyn Read + '_>)>, out: &mut dyn Write, size:
             s.spawn(|| loop {
                 let job = recv.lock().unwrap().recv();
                 let Ok((i, mut raw, us)) = job else { return };
-                let c = pack_block(&mut raw, &us, fast).expect("writing to memory");
+                let c = pack_block(&mut raw, &us, fast, tick).expect("writing to memory");
                 done.lock().unwrap().insert(i, c);
             });
         }
         let send = send; // dropped on return, which stops the workers
-        let mut p = Packer { ix: Index::default(), seen: HashMap::new(), raw: vec![], first: 0, size, send: &send };
+        let mut p = Packer { ix: Index::default(), seen: HashMap::new(), raw: vec![], first: 0, size, send: &send, tick };
         for (name, mut r) in files { p.file(name, &mut *r)? }
         p.flush()?;
         Ok(p.ix)
@@ -980,10 +992,18 @@ pub fn pack(files: Vec<(String, Box<dyn Read + '_>)>, out: &mut dyn Write, size:
 }
 
 // ---------- unpacking ----------
+/// What `stream` ticks in all: the blocks it has to decode, plus the bytes it hands over.
+pub fn stream_work(ix: &Index, order: &[u32]) -> u64 {
+    let at = ix.places();
+    let mut used = vec![false; ix.blocks.len()];
+    for &u in order { used[at[u as usize].0] = true }
+    let decode = ix.units.iter().zip(&at).filter(|(_, a)| used[a.0]).map(|(u, _)| u.len as u64).sum::<u64>();
+    decode + order.iter().map(|&u| ix.units[u as usize].len as u64).sum::<u64>()
+}
 type Decoded = Result<Arc<Vec<u8>>, String>;
 /// Hand the raw bytes of each unit in `order` to `sink`, in order, decoding blocks in parallel ahead of it.
-/// Reads `r` strictly forwards, so it may be a pipe or a socket.
-pub fn stream(ix: &Index, r: &mut (dyn Read + Send), order: &[u32], threads: usize, mut sink: impl FnMut(&[u8]) -> Res<()>) -> Res<()> {
+/// `tick` adds up to `stream_work`. Reads `r` strictly forwards, so it may be a pipe or a socket.
+pub fn stream(ix: &Index, r: &mut (dyn Read + Send), order: &[u32], threads: usize, tick: Tick, mut sink: impl FnMut(&[u8]) -> Res<()>) -> Res<()> {
     let at = ix.places();
     let mut last = vec![0usize; ix.blocks.len()]; // 1 + last position in `order` needing the block
     for (i, &u) in order.iter().enumerate() { last[at[u as usize].0] = i + 1 }
@@ -1012,7 +1032,7 @@ pub fn stream(ix: &Index, r: &mut (dyn Read + Send), order: &[u32], threads: usi
                 }
                 drop(g);
                 let d = match comp {
-                    Ok(c) => unpack_block(&c, &ix.units[start[i]..start[i + 1]], ix.blocks[i].2, ix.fast).map_err(|e| format!("block {i}: {e}")),
+                    Ok(c) => unpack_block(&c, &ix.units[start[i]..start[i + 1]], ix.blocks[i].2, ix.fast, tick).map_err(|e| format!("block {i}: {e}")),
                     Err(e) => Err(e.to_string()),
                 };
                 ready.lock().unwrap().0.insert(i, d.map(Arc::new));
@@ -1029,6 +1049,7 @@ pub fn stream(ix: &Index, r: &mut (dyn Read + Send), order: &[u32], threads: usi
                     st.0[&b].clone()?
                 };
                 sink(&raw[o..o + ix.units[u as usize].len])?;
+                tick(ix.units[u as usize].len as u64);
                 if last[b] == n + 1 { ready.lock().unwrap().0.remove(&b); }
             }
             Ok(())
@@ -1050,7 +1071,7 @@ impl Reader {
         let len = order.iter().map(|&u| ix.units[u as usize].len as u64).sum();
         let (tx, rx) = sync_channel(4);
         std::thread::spawn(move || {
-            let sent = stream(&ix, &mut r, &order, threads, |b| {
+            let sent = stream(&ix, &mut r, &order, threads, &|_| (), |b| {
                 b.chunks(1 << 20).try_for_each(|c| tx.send(Ok(c.to_vec())).map_err(|_| "reader dropped".into()))
             });
             if let Err(e) = sent { let _ = tx.send(Err(e.to_string())); }
@@ -1078,17 +1099,22 @@ impl Read for Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering::Relaxed;
     fn trip(files: &[Vec<u8>], fast: bool) -> usize {
         let v = files.iter().enumerate().map(|(i, f)| (format!("{i}"), Box::new(&f[..]) as Box<dyn Read>)).collect();
         let mut arc = vec![];
-        let ix = pack(v, &mut arc, 1 << 20, 4, fast).unwrap();
+        let ticks = std::sync::atomic::AtomicU64::new(0);
+        let ix = pack(v, &mut arc, 1 << 20, 4, fast, &|n| { ticks.fetch_add(n, Relaxed); }).unwrap();
+        assert_eq!(ticks.swap(0, Relaxed), files.iter().map(|f| f.len() as u64).sum::<u64>());
         let get = |arc: &[u8]| -> Res<Vec<Vec<u8>>> {
             let mut r = arc;
             let got = Index::read(&mut r)?;
             assert_eq!(got, ix);
             got.files.iter().map(|f| {
                 let (mut v, mut r) = (vec![], r);
-                stream(&got, &mut r, &f.1, 4, |b| Ok(v.extend_from_slice(b)))?;
+                ticks.store(0, Relaxed);
+                stream(&got, &mut r, &f.1, 4, &|n| { ticks.fetch_add(n, Relaxed); }, |b| Ok(v.extend_from_slice(b)))?;
+                assert_eq!(ticks.load(Relaxed), stream_work(&got, &f.1));
                 Ok(v)
             }).collect()
         };

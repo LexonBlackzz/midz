@@ -1,6 +1,8 @@
-use midz::{pack, stream, Index, Res, BLOCK};
+use midz::{pack, stream, stream_work, Index, Res, Tick, BLOCK};
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
+use std::io::{self, BufReader, BufWriter, IsTerminal, Read, Seek, Write};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 const USAGE: &str = "midz a out.midz files...     compress (\"-=name.mid\" reads stdin)
 midz x in.midz [dir]         extract
@@ -8,6 +10,40 @@ midz t in.midz               test
 midz l in.midz               list files and track starts
 midz p in.midz [file [trk]]  stream a file (or one track, numbered as in `l`) to stdout
 in.midz can be - for stdin. Options: -f fast to unpack, a bit bigger; -jN threads (about 350 MB of RAM each), -bN MiB per block (default 64)";
+
+/// Run `f` with a progress bar on stderr, if that is a terminal. `total` 0 = not known.
+/// `f`'s ticks add up to `total`; `size` is what that is in MIDI bytes, for the speed.
+fn with_bar<T>(total: u64, size: u64, f: impl FnOnce(Tick) -> T) -> T {
+    let done = AtomicU64::new(0);
+    let tick = |n| { done.fetch_add(n, Relaxed); };
+    if !io::stderr().is_terminal() { return f(&tick) }
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let (start, stopped) = (Instant::now(), stopped);
+            let mut seen = std::collections::VecDeque::from([(0.0, 0)]); // the last 10 seconds: easy blocks finish first, so the average misleads
+            while stopped.recv_timeout(Duration::from_millis(200)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                let now = (start.elapsed().as_secs_f64(), done.load(Relaxed));
+                seen.push_back(now);
+                if seen.len() > 50 { seen.pop_front(); }
+                let rate = (now.1 - seen[0].1) as f64 / (now.0 - seen[0].0);
+                eprint!("\r{:<78}", bar(now.1, total, size, now.0, rate));
+            }
+            eprint!("\r{:78}\r", "");
+        });
+        let r = f(&tick);
+        drop(stop);
+        r
+    })
+}
+fn bar(done: u64, total: u64, size: u64, secs: f64, rate: f64) -> String {
+    let time = |s: f64| { let s = s as u64; if s < 3600 { format!("{}:{:02}", s / 60, s % 60) } else { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } };
+    if total == 0 { return format!("{:.2} GB  {:.0} MB/s  {}", done as f64 / 1e9, rate / 1e6, time(secs)) }
+    let part = (done as f64 / total as f64).min(1.0);
+    let full = (part * 30.0) as usize;
+    let left = if rate > 0.0 { time(total.saturating_sub(done) as f64 / rate) } else { "?".into() };
+    format!("[{}{}] {:>3}%  {:.0} MB/s  {left} left", "#".repeat(full), "-".repeat(30 - full), (part * 100.0) as u32, rate / total as f64 * size as f64 / 1e6)
+}
 
 fn run() -> Res<()> {
     let mut threads = std::thread::available_parallelism()?.get();
@@ -21,19 +57,23 @@ fn run() -> Res<()> {
     let open = |f: &str| -> Res<Box<dyn Read + Send>> {
         Ok(if f == "-" { Box::new(io::stdin()) } else { Box::new(BufReader::with_capacity(1 << 20, File::open(f).map_err(|e| format!("{f}: {e}"))?)) })
     };
+    let size = |ix: &Index, order: &[u32]| order.iter().map(|&u| ix.units[u as usize].len as u64).sum::<u64>();
     let create = |p: &std::path::Path| -> Res<BufWriter<File>> {
         Ok(BufWriter::with_capacity(1 << 20, File::create_new(p).map_err(|e| format!("{}: {e}", p.display()))?))
     };
     match s[..] {
         ["a", out, ref files @ ..] if !files.is_empty() => {
             let mut v: Vec<(String, Box<dyn Read>)> = vec![];
+            let mut size = Some(0u64); // of all files, unless one is stdin
             for f in files {
-                if let Some(n) = f.strip_prefix("-=") { v.push((n.into(), open("-")?)); continue }
+                if let Some(n) = f.strip_prefix("-=") { v.push((n.into(), open("-")?)); size = None; continue }
                 let n = std::path::Path::new(f).file_name().ok_or("bad name")?.to_string_lossy().into_owned();
                 v.push((n, open(f)?));
+                size = size.map(|s| s + std::fs::metadata(f).map_or(0, |m| m.len()));
             }
             let mut w = create(out.as_ref())?;
-            let ix = pack(v, &mut w, block, threads, fast)?;
+            let size = size.unwrap_or(0);
+            let ix = with_bar(size, size, |tick| pack(v, &mut w, block, threads, fast, tick))?;
             for (n, us) in &ix.files {
                 eprintln!("{n}: {} bytes", us.iter().map(|&u| ix.units[u as usize].len as u64).sum::<u64>());
             }
@@ -53,11 +93,11 @@ fn run() -> Res<()> {
                 outs.push((w, us.len()));
             }
             let mut f = 0;
-            stream(&ix, &mut *r, &order, threads, |b| {
+            with_bar(stream_work(&ix, &order), size(&ix, &order), |tick| stream(&ix, &mut *r, &order, threads, tick, |b| {
                 while outs[f].1 == 0 { f += 1 }
                 outs[f].1 -= 1;
                 Ok(outs[f].0.write_all(b)?)
-            })?;
+            }))?;
             for (w, _) in &mut outs { w.flush()? }
             ix.files.iter().for_each(|f| eprintln!("{}: OK", f.0));
         }
@@ -89,7 +129,7 @@ fn run() -> Res<()> {
                 if order.is_empty() { return Err("no such track".into()) }
             }
             let mut w = io::stdout().lock();
-            stream(&ix, &mut *r, &order, threads, |b| Ok(w.write_all(b)?))?;
+            with_bar(stream_work(&ix, &order), size(&ix, &order), |tick| stream(&ix, &mut *r, &order, threads, tick, |b| Ok(w.write_all(b)?)))?;
             w.flush()?;
         }
         _ => return Err(USAGE.into()),

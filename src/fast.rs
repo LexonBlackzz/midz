@@ -3,7 +3,7 @@
 //! An .xz stream of: 4 varints (sizes of the parts below, literals last), then
 //!   literal bytes before each match | match length - MIN | match source | the literals
 //! A source is 0..2 = same distance as the last / 2nd / 3rd last different one, else distance + 2.
-use crate::{next_event, Res, Unit};
+use crate::{next_event, Res, Tick, Unit};
 use liblzma::stream::{Check, Filters, LzmaOptions, Stream, PRESET_EXTREME};
 use std::io::Read;
 
@@ -55,7 +55,19 @@ fn same(b: &[u8], q: usize, p: usize, end: usize) -> usize {
     l
 }
 
-pub fn pack(raw: &[u8], units: &[Unit]) -> Res<Vec<u8>> {
+/// Tells `tick` how far the packing is, as LZMA2 takes in what it is given.
+struct Watched<'a> { left: &'a [u8], all: usize, raw: usize, told: u64, tick: Tick<'a> }
+impl Read for Watched<'_> {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.left.read(b)?;
+        let now = ((self.all - self.left.len()) as u128 * self.raw as u128 / self.all as u128) as u64;
+        (self.tick)(now - self.told);
+        self.told = now;
+        Ok(n)
+    }
+}
+
+pub fn pack(raw: &[u8], units: &[Unit], tick: Tick) -> Res<Vec<u8>> {
     let (mut runs, mut lens, mut dists, mut lits) = (vec![], vec![], vec![], vec![]);
     let mut table = Table(vec![[0; WAYS]; 1 << BITS]);
     let mut reps = [0usize; 3];
@@ -115,7 +127,8 @@ pub fn pack(raw: &[u8], units: &[Unit]) -> Res<Vec<u8>> {
     o.dict_size((all.len() as u32).clamp(1 << 16, 1 << 30)); // no bigger than useful: the decoder allocates it
     let xz = Stream::new_stream_encoder(Filters::new().lzma2(&o), Check::None)?;
     let mut out = vec![];
-    liblzma::bufread::XzEncoder::new_stream(&all[..], xz).read_to_end(&mut out)?;
+    let all = Watched { left: &all, all: all.len(), raw: raw.len(), told: 0, tick };
+    liblzma::read::XzEncoder::new_stream(all, xz).read_to_end(&mut out)?;
     Ok(out)
 }
 
