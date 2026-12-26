@@ -4,8 +4,8 @@ Compressed archive format for MIDI files, built for black MIDIs. Lossless for an
 
 | MIDI | Raw | 7z | midz | midz max (`-m`) |
 |---|---|---|---|---|
-| Septette for the Dead Princess, Sink LAST V Merger Update | 142 GB | 140.3 MB* | 1.62 MB | 0.78 MB |
-| Quazar of Sanxion - Funky Stars Final Merged | 28.2 GB | 18.5 MB* | 3.58 MB | 1.87 MB |
+| Septette for the Dead Princess, Sink LAST V Merger Update | 142 GB | 140.3 MB* | 1.61 MB | 0.78 MB |
+| Quazar of Sanxion - Funky Stars Final Merged | 28.2 GB | 18.5 MB* | 3.55 MB | 1.87 MB |
 | The Nuker 3 F3 | 4.24 GB | 5.95 MB | 3.91 MB | 2.18 MB |
 | The Nuker 2 - Final 1 | 1.14 GB | 4.17 MB | 3.16 MB | 1.84 MB |
 | Hypernova | 498 MB | 9.45 MB | 8.40 MB | 6.55 MB |
@@ -19,14 +19,18 @@ By default midz is made to load fast: on a 13600KF, Funky Stars decodes in 2.5 s
     midz a out.midz files...     compress ("-=name.mid" reads stdin)
     midz x in.midz [dir]         extract
     midz t in.midz               test
-    midz l in.midz               list files and track starts
+    midz l in.midz               list files, track starts and which tracks are identical
     midz p in.midz [file [trk]]  stream a file, or one track, to stdout
 
 `-m` packs smallest, `-jN` sets threads (with `-m`, about 350 MB of RAM each, plus the block), `-bN` the MiB of raw MIDI per block (default 64).
 
 As a library, `midz::Reader::new(file, 0, threads)` gives a file's MIDI bytes as a plain `Read`.
 
-How it works: identical tracks are stored once, and the rest is cut into independent blocks. By default, long repeats of any length are cut out of each block and LZMA2 packs what is left (`src/fast.rs`). With `-m`, a MIDI parser predicts each event, such as which sounding notes are due to end, and a context-mixing coder stores only the surprises. The format is described at the top of `src/lib.rs`.
+**For players:** merged black MIDIs are mostly copies of the same tracks, and the index says which, before anything is unpacked. `Index::tracks` lists every track's start, length and the first one identical to it, and `Reader::unique` leaves the repeats out. In Septette, 58,910 of 60,300 tracks are repeats: with this, Kimrashi loads its 17.7 billion notes in 1.6 s instead of 34 s, using 1.3 GB of RAM instead of 3.7.
+
+**Other languages:** [FORMAT.md](FORMAT.md) has all you need to write your own reader for the default (fast) archives, and [examples/midz.py](examples/midz.py) is a small one in plain Python.
+
+How it works: identical tracks are stored once, and the rest is cut into independent blocks. By default, long repeats of any length are cut out of each block and LZMA2 packs what is left (`src/fast.rs`). With `-m`, a MIDI parser predicts each event, such as which sounding notes are due to end, and a context-mixing coder stores only the surprises.
 
 Known weak spot: whole blocks are held in RAM while loading.
 

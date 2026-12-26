@@ -11,22 +11,31 @@ const MIN: usize = 64; // LZMA2 is better at the shorter ones
 const BITS: u32 = 20;
 const WAYS: usize = 4;
 
-fn put(o: &mut Vec<u8>, mut v: usize) {
+pub fn put(o: &mut Vec<u8>, mut v: usize) {
     while v > 127 {
         o.push(v as u8 | 128);
         v >>= 7;
     }
     o.push(v as u8);
 }
-fn get(b: &mut &[u8]) -> Res<usize> {
+pub fn get(b: &mut &[u8]) -> Res<usize> {
     let mut v = 0u64;
     for i in 0..5 {
-        let (&x, rest) = b.split_first().ok_or("corrupt block")?;
+        let (&x, rest) = b.split_first().ok_or("corrupt archive")?;
         *b = rest;
         v |= (x as u64 & 127) << (7 * i);
         if x < 128 { return Ok(v as usize) }
     }
-    Err("corrupt block".into())
+    Err("corrupt archive".into())
+}
+/// `r`, about `len` bytes, as an .xz stream.
+pub fn xz(r: impl Read, len: usize) -> Res<Vec<u8>> {
+    let mut o = LzmaOptions::new_preset(9 | PRESET_EXTREME)?;
+    o.dict_size((len as u32).clamp(1 << 16, 1 << 30)); // no bigger than useful: the decoder allocates it
+    let xz = Stream::new_stream_encoder(Filters::new().lzma2(&o), Check::Crc32)?;
+    let mut out = vec![];
+    liblzma::read::XzEncoder::new_stream(r, xz).read_to_end(&mut out)?;
+    Ok(out)
 }
 
 /// The last few places each 24-byte string was seen at the start of an event.
@@ -122,14 +131,7 @@ pub fn pack(raw: &[u8], units: &[Unit], tick: Tick) -> Res<Vec<u8>> {
     let parts = [runs, lens, dists, lits];
     for v in &parts { put(&mut all, v.len()) }
     for v in &parts { all.extend_from_slice(v) }
-
-    let mut o = LzmaOptions::new_preset(9 | PRESET_EXTREME)?;
-    o.dict_size((all.len() as u32).clamp(1 << 16, 1 << 30)); // no bigger than useful: the decoder allocates it
-    let xz = Stream::new_stream_encoder(Filters::new().lzma2(&o), Check::None)?;
-    let mut out = vec![];
-    let all = Watched { left: &all, all: all.len(), raw: raw.len(), told: 0, tick };
-    liblzma::read::XzEncoder::new_stream(all, xz).read_to_end(&mut out)?;
-    Ok(out)
+    xz(Watched { left: &all, all: all.len(), raw: raw.len(), told: 0, tick }, all.len())
 }
 
 pub fn unpack(comp: &[u8], len: usize) -> Res<Vec<u8>> {

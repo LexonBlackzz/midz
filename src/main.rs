@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 const USAGE: &str = "midz a out.midz files...     compress (\"-=name.mid\" reads stdin)
 midz x in.midz [dir]         extract
 midz t in.midz               test
-midz l in.midz               list files and track starts
+midz l in.midz               list files, track starts and which tracks are identical
 midz p in.midz [file [trk]]  stream a file (or one track, numbered as in `l`) to stdout
 in.midz can be - for stdin. Options: -m max: smallest, but slow both ways; -jN threads (with -m, about 350 MB of RAM each), -bN MiB per block (default 64)";
 
@@ -106,13 +106,15 @@ fn run() -> Res<()> {
             let at = ix.places();
             let mut out = BufWriter::new(io::stdout().lock());
             for (i, (n, us)) in ix.files.iter().enumerate() {
-                writeln!(out, "file {i}: {n}\n{:>7} {:>14} {:>12} {:>6} {:>12}", "trk", "start", "bytes", "block", "in block")?;
+                writeln!(out, "file {i}: {n}\n{:>7} {:>14} {:>12} {:>6} {:>12} {:>8}", "trk", "start", "bytes", "block", "in block", "same as")?;
+                let tracks = ix.tracks(i);
                 let (mut o, mut t) = (0u64, -2i64); // the MThd is -1, so tracks count from 0
                 for &u in us {
                     let (x, (b, p)) = (ix.units[u as usize], at[u as usize]);
                     t += !x.cont as i64;
                     let name = if x.cont { "+".into() } else if t < 0 { "head".into() } else { t.to_string() };
-                    writeln!(out, "{name:>7} {o:>14} {:>12} {b:>6} {p:>12}", x.len)?;
+                    let same = tracks.get(t as usize).filter(|k| !x.cont && k.same_as != t as usize).map_or(String::new(), |k| format!(" {:>8}", k.same_as));
+                    writeln!(out, "{name:>7} {o:>14} {:>12} {b:>6} {p:>12}{same}", x.len)?;
                     o += x.len as u64;
                 }
             }

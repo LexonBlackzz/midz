@@ -1,6 +1,8 @@
 //! midz: compressed archive format for (black) MIDIs. Multithreaded, seekable and streamable.
 //!
-//!   "MIDZ", '1' (small) or '2' (fast), u32 index size, u64 index hash, index, blocks...
+//!   "MIDZ", '3' (fast) or '4' (small), u32 index size, u64 index hash, index, blocks...
+//!   FORMAT.md has the details, for whoever wants to write their own reader.
+//!   ('2' and '1' were the same with another index. They are still read.)
 //!
 //! The index lists every file's tracks, their sizes, and which block they sit in; track starts are the
 //! running sums. Identical tracks are stored once. Blocks decode independently of each other.
@@ -13,11 +15,12 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 
 mod fast;
+use fast::{get, put};
 
 /// Called from any thread with a number of raw bytes just dealt with.
 pub type Tick<'a> = &'a (dyn Fn(u64) + Sync);
 pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
-pub const MAGIC: &[u8; 4] = b"MIDZ"; // then '1' = small (context mixing), '2' = fast (LZMA2)
+pub const MAGIC: &[u8; 4] = b"MIDZ"; // then '3' = fast (LZMA2), '4' = small (context mixing)
 pub const BLOCK: usize = 64; // default MiB of raw MIDI per block; bigger = smaller archive, less parallel
 const MINRUN: u32 = 12; // matched bytes needed before we bother coding a run
 const LONG: usize = 24; // bytes hashed by the long / short match finders
@@ -75,8 +78,8 @@ impl<'a> Ac<'a> {
         }
         b
     }
-    fn flat(&mut self, v: u64, n: u32) -> u64 {
-        (0..n).rev().fold(0, |r, i| r << 1 | self.bit((v >> i & 1) as u32, 32768) as u64)
+    fn flat(&mut self, n: u32) -> u64 {
+        (0..n).fold(0, |r, _| r << 1 | self.bit(0, 32768) as u64)
     }
     fn finish(mut self) -> Res<()> {
         let mut w = self.out.take().unwrap();
@@ -85,31 +88,29 @@ impl<'a> Ac<'a> {
         self.err.map_or(Ok(()), |e| Err(e.into()))
     }
 }
-/// Adaptive-bit number coder (Elias-gamma shaped).
+/// Adaptive-bit number coder (Elias-gamma shaped). Only the old index uses it.
 struct Num(Vec<u16>);
 impl Num {
     fn new() -> Self {
         Num(vec![32768; 64 * 4 + 64 * 64])
     }
-    fn b(&mut self, ac: &mut Ac, i: usize, b: u32) -> u32 {
+    fn b(&mut self, ac: &mut Ac, i: usize) -> u32 {
         let p = &mut self.0[i];
-        let b = ac.bit(b, (*p as u32).clamp(32, 65503));
+        let b = ac.bit(0, (*p as u32).clamp(32, 65503));
         if b != 0 { *p += (65535 - *p) >> 4 } else { *p -= *p >> 4 }
         b
     }
-    fn code(&mut self, ac: &mut Ac, v: u32) -> u32 {
-        let v = v as u64 + 1;
-        let want = 63 - v.leading_zeros();
+    fn read(&mut self, ac: &mut Ac) -> u32 {
         let mut n = 1usize;
-        for i in (0..6).rev() {
-            n = n << 1 | self.b(ac, n, want >> i & 1) as usize;
+        for _ in 0..6 {
+            n = n << 1 | self.b(ac, n) as usize;
         }
         let nb = n & 63;
         let mut r = 1u64;
         for i in (0..nb).rev() {
             // top 3 mantissa bits get full context, the rest only their position
             let c = if nb - i <= 3 { r as usize } else { 8 + i };
-            r = r << 1 | self.b(ac, 256 + nb * 64 + c, (v >> i & 1) as u32) as u64;
+            r = r << 1 | self.b(ac, 256 + nb * 64 + c) as u64;
         }
         (r - 1) as u32
     }
@@ -797,48 +798,125 @@ pub struct Index {
     pub units: Vec<Unit>,
     pub blocks: Vec<(usize, usize, u64)>, // units in block, compressed size, hash of raw bytes
 }
+/// A track of a file, as `Index::tracks` lists them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Track {
+    pub start: u64, // where its MTrk begins in the MIDI file
+    pub len: u64,   // with the 8 bytes of "MTrk" and length
+    pub same_as: usize, // the first track identical to it: its own number, unless it is a repeat
+    pub units: std::ops::Range<usize>, // which of the file's units it is made of
+}
 impl Index {
-    /// Same walk for writing and reading; `ac` knows which.
-    fn code(&mut self, ac: &mut Ac) -> Res<()> {
-        let enc = ac.out.is_some();
-        let mut n: Vec<Num> = (0..8).map(|_| Num::new()).collect();
-        fn len<T: Clone>(v: &mut Vec<T>, d: T, n: &mut Num, ac: &mut Ac) -> Res<()> {
-            let l = n.code(ac, v.len() as u32) as usize;
-            if l > 1 << 26 || ac.over > 8 { return Err("corrupt index".into()) }
-            if v.len() != l { v.resize(l, d) }
-            Ok(())
+    /// The tracks of file number `file`, from the index alone: nothing is decoded. A player needs to
+    /// load only those whose `same_as` is themselves (see `Reader::unique`).
+    pub fn tracks(&self, file: usize) -> Vec<Track> {
+        let us = &self.files[file].1;
+        let size = |r: std::ops::Range<usize>| us[r].iter().map(|&u| self.units[u as usize].len as u64).sum::<u64>();
+        let starts: Vec<usize> = (1..us.len()).filter(|&i| !self.units[us[i] as usize].cont).collect();
+        // Only a MIDI's first unit is 14 bytes (the MThd). In anything else, repeats mean nothing to a player.
+        let midi = us.first().is_some_and(|&u| self.units[u as usize].len == 14);
+        let mut seen = HashMap::new();
+        let mut start = size(0..starts.first().copied().unwrap_or(0));
+        starts.iter().enumerate().map(|(i, &s)| {
+            let units = s..starts.get(i + 1).copied().unwrap_or(us.len());
+            let len = size(units.clone());
+            let same_as = if midi { *seen.entry(&us[units.clone()]).or_insert(i) } else { i };
+            start += len;
+            Track { start: start - len, len, same_as, units }
+        }).collect()
+    }
+    /// The index as it is stored: varints, packed as .xz (see FORMAT.md).
+    fn write(&self) -> Res<Vec<u8>> {
+        let mut v = vec![];
+        put(&mut v, self.units.len());
+        for u in &self.units { put(&mut v, u.len * 2 + u.cont as usize) }
+        put(&mut v, self.blocks.len());
+        for b in &self.blocks {
+            put(&mut v, b.0);
+            put(&mut v, b.1);
+            v.extend_from_slice(&b.2.to_le_bytes());
         }
-        len(&mut self.units, Unit { len: 0, cont: false }, &mut n[0], ac)?;
-        let mut prev = [0u32; 2];
-        for u in &mut self.units {
-            // lengths repeat a lot: "same as last", "same as the one before", or new
-            let k = if u.len as u32 == prev[0] { 0 } else if u.len as u32 == prev[1] { 1 } else { 2 };
-            let l = match n[1].code(ac, k) { 0 => prev[0], 1 => prev[1], _ => n[2].code(ac, u.len as u32) };
-            if l != prev[0] { prev = [l, prev[0]] }
-            *u = Unit { len: l as usize, cont: n[3].code(ac, u.cont as u32) != 0 };
-        }
-        len(&mut self.blocks, (0, 0, 0), &mut n[0], ac)?;
-        let mut left = self.units.len();
-        for b in &mut self.blocks {
-            *b = (n[4].code(ac, b.0 as u32) as usize, n[5].code(ac, b.1 as u32) as usize, ac.flat(b.2, 64));
-            left = left.checked_sub(b.0).ok_or("corrupt index")?;
-        }
-        len(&mut self.files, Default::default(), &mut n[0], ac)?;
-        for (name, us) in &mut self.files {
-            let mut s = name.as_bytes().to_vec();
-            len(&mut s, 0, &mut n[0], ac)?;
-            s.iter_mut().for_each(|b| *b = ac.flat(*b as u64, 8) as u8);
-            *name = String::from_utf8(s)?;
-            len(us, 0, &mut n[0], ac)?;
-            let mut last = 0u32; // tracks usually refer to the unit after the previous one
-            for u in us {
-                *u = last.wrapping_add(n[6].code(ac, u.wrapping_sub(last).wrapping_add(1 << 20))).wrapping_sub(1 << 20);
-                last = u.wrapping_add(1);
-                if !enc && *u as usize >= self.units.len() { return Err("corrupt index".into()) }
+        put(&mut v, self.files.len());
+        let mut new = 0;
+        for (name, us) in &self.files {
+            put(&mut v, name.len());
+            v.extend_from_slice(name.as_bytes());
+            put(&mut v, us.len());
+            for &u in us {
+                put(&mut v, if u == new { 0 } else { u as usize + 1 });
+                new += (u == new) as u32;
             }
         }
+        fast::xz(&v[..], v.len())
+    }
+    fn parse(v: &[u8]) -> Res<Index> {
+        let bad = "corrupt index";
+        let mut all = vec![];
+        liblzma::bufread::XzDecoder::new(v).take(1 << 30).read_to_end(&mut all)?;
+        let mut b = &all[..];
+        let mut ix = Index::default();
+        for _ in 0..get(&mut b)? {
+            let n = get(&mut b)?;
+            ix.units.push(Unit { len: n / 2, cont: n % 2 != 0 });
+        }
+        let mut left = ix.units.len();
+        for _ in 0..get(&mut b)? {
+            let (n, size) = (get(&mut b)?, get(&mut b)?);
+            let (h, rest) = b.split_first_chunk().ok_or(bad)?;
+            b = rest;
+            ix.blocks.push((n, size, u64::from_le_bytes(*h)));
+            left = left.checked_sub(n).ok_or(bad)?;
+        }
+        let mut new = 0;
+        for _ in 0..get(&mut b)? {
+            let n = get(&mut b)?;
+            let (name, rest) = b.split_at_checked(n).ok_or(bad)?;
+            b = rest;
+            let mut us = vec![];
+            for _ in 0..get(&mut b)? {
+                let u = match get(&mut b)? { 0 => { new += 1; new - 1 } n => n - 1 };
+                if u >= ix.units.len() { return Err(bad.into()) }
+                us.push(u as u32);
+            }
+            ix.files.push((String::from_utf8(name.to_vec())?, us));
+        }
+        if left != 0 { return Err(bad.into()) }
+        Ok(ix)
+    }
+    /// The index of archives '1' and '2', arithmetic coded. Only read any more.
+    fn old(ac: &mut Ac) -> Res<Index> {
+        let mut x = Index::default();
+        let mut n: Vec<Num> = (0..8).map(|_| Num::new()).collect();
+        let len = |n: &mut Num, ac: &mut Ac| -> Res<usize> {
+            let l = n.read(ac) as usize;
+            if l > 1 << 26 || ac.over > 8 { Err("corrupt index".into()) } else { Ok(l) }
+        };
+        let mut prev = [0u32; 2];
+        for _ in 0..len(&mut n[0], ac)? {
+            // lengths repeat a lot: "same as last", "same as the one before", or new
+            let l = match n[1].read(ac) { 0 => prev[0], 1 => prev[1], _ => n[2].read(ac) };
+            if l != prev[0] { prev = [l, prev[0]] }
+            x.units.push(Unit { len: l as usize, cont: n[3].read(ac) != 0 });
+        }
+        let mut left = x.units.len();
+        for _ in 0..len(&mut n[0], ac)? {
+            let b = (n[4].read(ac) as usize, n[5].read(ac) as usize, ac.flat(64));
+            left = left.checked_sub(b.0).ok_or("corrupt index")?;
+            x.blocks.push(b);
+        }
+        for _ in 0..len(&mut n[0], ac)? {
+            let name = (0..len(&mut n[0], ac)?).map(|_| ac.flat(8) as u8).collect();
+            let (mut us, mut last) = (vec![], 0u32); // tracks usually refer to the unit after the previous one
+            for _ in 0..len(&mut n[0], ac)? {
+                let u = last.wrapping_add(n[6].read(ac)).wrapping_sub(1 << 20);
+                last = u.wrapping_add(1);
+                if u as usize >= x.units.len() { return Err("corrupt index".into()) }
+                us.push(u);
+            }
+            x.files.push((String::from_utf8(name)?, us));
+        }
         if left != 0 || ac.over > 8 { return Err("corrupt index".into()) }
-        Ok(())
+        Ok(x)
     }
     /// unit -> (block, offset in block)
     pub fn places(&self) -> Vec<(usize, usize)> {
@@ -855,13 +933,12 @@ impl Index {
     pub fn read(r: &mut dyn Read) -> Res<Index> {
         let mut m = [0u8; 17];
         r.read_exact(&mut m)?;
-        if m[..4] != MAGIC[..] || !matches!(m[4], b'1' | b'2') { return Err("not a midz archive".into()) }
+        if m[..4] != MAGIC[..] || !matches!(m[4], b'1'..=b'4') { return Err("not a midz archive".into()) }
         let mut v = vec![];
         Read::take(&mut *r, u32::from_le_bytes(m[5..9].try_into()?) as u64).read_to_end(&mut v)?;
         if hash(&v) != u64::from_le_bytes(m[9..17].try_into()?) { return Err("index checksum mismatch".into()) }
-        let mut x = Index { fast: m[4] == b'2', ..Default::default() };
-        x.code(&mut Ac::dec(&v[..]))?;
-        Ok(x)
+        let ix = if m[4] < b'3' { Index::old(&mut Ac::dec(&v[..]))? } else { Index::parse(&v)? };
+        Ok(Index { fast: matches!(m[4], b'2' | b'3'), ..ix })
     }
 }
 
@@ -976,13 +1053,10 @@ pub fn pack(files: Vec<(String, Box<dyn Read + '_>)>, out: &mut dyn Write, size:
     })?;
     let done = done.into_inner().unwrap();
     for (b, c) in ix.blocks.iter_mut().zip(done.values()) { b.1 = c.len() }
-    let mut v = vec![];
-    let mut ac = Ac::enc(&mut v);
-    ix.code(&mut ac)?;
-    ac.finish()?;
+    let v = ix.write()?;
     ix.fast = fast;
     out.write_all(MAGIC)?;
-    out.write_all(if fast { b"2" } else { b"1" })?;
+    out.write_all(if fast { b"3" } else { b"4" })?;
     out.write_all(&(v.len() as u32).to_le_bytes())?;
     out.write_all(&hash(&v).to_le_bytes())?;
     out.write_all(&v)?;
@@ -1062,12 +1136,28 @@ pub fn stream(ix: &Index, r: &mut (dyn Read + Send), order: &[u32], threads: usi
 }
 
 /// The raw bytes of one archived file as a plain `Read`, decoded in parallel in the background.
+/// `len` = how many it gives.
 pub struct Reader { rx: Receiver<Result<Vec<u8>, String>>, buf: Vec<u8>, at: usize, pub len: u64 }
 impl Reader {
     /// `file` = which of `Index::files`.
     pub fn new(mut r: impl Read + Send + 'static, file: usize, threads: usize) -> Res<Reader> {
         let ix = Index::read(&mut r)?;
         let order = ix.files.get(file).ok_or("no such file")?.1.clone();
+        Self::start(r, ix, order, threads)
+    }
+    /// The same without the tracks that repeat an earlier one: the header, then each track that is its
+    /// own `same_as` in the list returned, in order.
+    pub fn unique(mut r: impl Read + Send + 'static, file: usize, threads: usize) -> Res<(Reader, Vec<Track>)> {
+        let ix = Index::read(&mut r)?;
+        let us = &ix.files.get(file).ok_or("no such file")?.1;
+        let tracks = ix.tracks(file);
+        let mut order = us[..tracks.first().map_or(us.len(), |t| t.units.start)].to_vec();
+        for (i, t) in tracks.iter().enumerate() {
+            if t.same_as == i { order.extend(&us[t.units.clone()]) }
+        }
+        Ok((Self::start(r, ix, order, threads)?, tracks))
+    }
+    fn start(mut r: impl Read + Send + 'static, ix: Index, order: Vec<u32>, threads: usize) -> Res<Reader> {
         let len = order.iter().map(|&u| ix.units[u as usize].len as u64).sum();
         let (tx, rx) = sync_channel(4);
         std::thread::spawn(move || {
@@ -1125,7 +1215,22 @@ mod tests {
             assert_eq!(r.len, f.len() as u64);
             r.read_to_end(&mut v).unwrap();
             assert!(v == *f);
+            // the unique tracks and the list make the file again
+            let (mut r, tracks) = Reader::unique(io::Cursor::new(arc.clone()), i, 3).unwrap();
+            v.clear();
+            assert_eq!(r.read_to_end(&mut v).unwrap() as u64, r.len);
+            let mut at = tracks.first().map_or(f.len() as u64, |t| t.start);
+            let (mut full, mut from) = (v[..at as usize].to_vec(), vec![]);
+            for (n, t) in tracks.iter().enumerate() {
+                assert_eq!(t.start, full.len() as u64);
+                from.push(if t.same_as == n { at } else { from[t.same_as] });
+                if t.same_as == n { at += t.len }
+                full.extend_from_slice(&v[from[n] as usize..(from[n] + t.len) as usize]);
+            }
+            assert!(full == *f && at == v.len() as u64);
         }
+        // in the MIDI, the third track is the first again
+        assert_eq!(ix.tracks(0).iter().map(|t| t.same_as).collect::<Vec<_>>(), [0, 1, 0]);
         // damage must be reported, not silently accepted
         assert!(get(&arc[..arc.len() - arc.len() / 4]).is_err());
         let mid = arc.len() / 2;
