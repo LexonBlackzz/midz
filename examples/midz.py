@@ -25,19 +25,68 @@ def varints(b):
     return out
 
 
+RUNS, LENS, DISTS, DELTAS, KINDS, KEYS, VELS, OFFS, CTLS, REST = range(10)
+
+
 def unpack(packed, size):
     """A fast block's bytes."""
-    b, p, sizes, parts = lzma.decompress(packed), 0, [], []
-    for _ in range(4):
+    b, p, sizes, parts = lzma.decompress(packed), 1, [], []
+    how, at = b[0], [0] * 10  # how keys are written, and how far each part is used up
+    for _ in range(10):
         n, p = varint(b, p)
         sizes.append(n)
     for n in sizes:
         parts.append(b[p:p + n])
         p += n
-    literals, at, out, last = parts[3], 0, bytearray(), [0, 0, 0]
-    for run, length, d in zip(*map(varints, parts[:3])):
-        out += literals[at:at + run]
-        at += run
+    kinds, rest, deltas, keys = parts[KINDS], parts[REST], parts[DELTAS], parts[KINDS if how == 2 else KEYS]
+    keys_at = KINDS if how == 2 else KEYS
+    out, key, last = bytearray(), 0, [0, 0, 0]
+
+    def literals(end):
+        nonlocal key
+        while len(out) < end:
+            kind = kinds[at[KINDS]]
+            at[KINDS] += 1
+            if kind == 0:  # so many bytes, whatever they are
+                n, p = varint(rest, at[REST])
+                at[REST] = p + n
+                out.extend(rest[p:p + n])
+                continue
+            while True:
+                x = deltas[at[DELTAS]]
+                at[DELTAS] += 1
+                out.append(x)
+                if x < 128:
+                    break
+            if kind >= 128:
+                out.append(kind)
+            if kind >= 0xF0:  # SysEx, or a meta event with its type: length (highest 7 bits first) and data
+                start = at[REST]
+                p, n = start + (kind == 0xFF), 0
+                while True:
+                    x = rest[p]
+                    p += 1
+                    n = n << 7 | x & 127
+                    if x < 128:
+                        break
+                at[REST] = p + n
+                out.extend(rest[start:p + n])
+                continue
+            key = keys[at[keys_at]] if how else key + keys[at[keys_at]] & 255
+            at[keys_at] += 1
+            out.append(key)
+            if kind >= 128:
+                kind >>= 4
+            if kind not in (0xC, 0xD):
+                part = VELS if kind == 9 else OFFS if kind == 8 else CTLS
+                out.append(parts[part][at[part]])
+                at[part] += 1
+        if len(out) != end:
+            raise ValueError("corrupt block")
+
+    dists = struct.unpack(f">{len(parts[DISTS]) // 4}I", parts[DISTS])
+    for run, length, d in zip(varints(parts[RUNS]), varints(parts[LENS]), dists):
+        literals(len(out) + run)
         length += 64
         dist = last[d] if d < 3 else d - 2
         last.pop(min(d, 2))
@@ -47,9 +96,7 @@ def unpack(packed, size):
         start = len(out) - dist
         piece = out[start:start + length]
         out += (piece * (length // len(piece) + 1))[:length]  # (it may overlap itself)
-    out += literals[at:]
-    if len(out) != size:
-        raise ValueError("corrupt block")
+    literals(size)
     return bytes(out)
 
 
@@ -57,9 +104,9 @@ class Midz:
     def __init__(self, path):
         self.f = open(path, "rb")
         magic, kind, size, _hash = struct.unpack("<4scIQ", self.f.read(17))
-        if magic != b"MIDZ" or kind not in b"345":
+        if magic != b"MIDZ" or kind not in b"56":
             raise ValueError("not a midz archive this can read")
-        self.fast = kind == b"3"
+        self.fast = kind == b"6"
         b, p = lzma.decompress(self.f.read(size)), 0
 
         def num():

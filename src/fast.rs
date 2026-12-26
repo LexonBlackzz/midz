@@ -1,15 +1,86 @@
-//! Fast blocks: long repeats are cut out (any length, any distance), LZMA2 packs what is left.
+//! Fast blocks: long repeats are cut out (any length, any distance), the events left are sorted by what their bytes
+//! mean, and LZMA2 packs all that.
 //!
-//! An .xz stream of: 4 varints (sizes of the parts below, literals last), then
-//!   literal bytes before each match | match length - MIN | match source | the literals
-//! A source is 0..2 = same distance as the last / 2nd / 3rd last different one, else distance + 2.
-use crate::{next_event, Res, Tick, Unit};
+//! An .xz stream of: a byte (how keys are written), a varint for the size of each part, then the parts (see `Parts` and
+//! FORMAT.md).
+use crate::{next_event, varlen, Res, Tick, Unit};
 use liblzma::stream::{Check, Filters, LzmaOptions, Stream, PRESET_EXTREME};
 use std::io::Read;
 
-const MIN: usize = 64; // LZMA2 is better at the shorter ones
+const MIN: usize = 64; // shorter repeats are left to LZMA2
 const BITS: u32 = 20;
-const WAYS: usize = 4;
+const WAYS: usize = 64;
+
+// What is in `Parts`, in this order.
+const RUNS: usize = 0; // varints: literal bytes before each match
+const LENS: usize = 1; // varints: match lengths
+const DISTS: usize = 2; // 4 bytes each, highest first: 0..2 = same distance as the last / 2nd / 3rd last different one, else distance + 2
+const DELTAS: usize = 3; // of each event, as they were
+const KINDS: usize = 4; // of each event: its status byte, or if it had none, the upper half of the one that goes on. Or `RAW`
+const KEYS: usize = 5; // first data byte (see `DIFF`)
+const VELS: usize = 6; // second data byte, of note-ons,
+const OFFS: usize = 7; // of note-offs,
+const CTLS: usize = 8; // and of anything else
+const REST: usize = 9; // SysEx and meta events from behind the status byte on, and for `RAW` a varint and as many bytes
+const PARTS: usize = 10;
+const RAW: u8 = 0;
+
+// How keys are written, whatever makes the block smallest:
+const DIFF: u8 = 0; // each less the one before
+const PLAIN: u8 = 1; // as they are
+const PAIRS: u8 = 2; // as they are, but each behind its kind in `KINDS`
+
+#[derive(Default)]
+struct Parts { p: [Vec<u8>; PARTS] }
+impl Parts {
+    fn raw(&mut self, b: &[u8]) {
+        if b.is_empty() { return }
+        self.p[KINDS].push(RAW);
+        put(&mut self.p[REST], b.len());
+        self.p[REST].extend_from_slice(b);
+    }
+    /// One event, whose status byte is `st`, there or not.
+    fn event(&mut self, b: &[u8], st: u8) {
+        let i = b.iter().position(|x| *x < 128).map_or(b.len(), |i| i + 1);
+        let given = b.get(i).is_some_and(|x| *x >= 128);
+        let data = &b[(i + given as usize).min(b.len())..];
+        let whole = match st { 0xf0.. => given, 0xc0..=0xdf => data.len() == 1, 0x80.. => data.len() == 2, _ => false };
+        if !whole { return self.raw(b) }
+        self.p[DELTAS].extend_from_slice(&b[..i]);
+        self.p[KINDS].push(if given { st } else { st >> 4 });
+        if st >= 0xf0 { return self.p[REST].extend_from_slice(data) }
+        self.p[KEYS].push(data[0]);
+        if let Some(v) = data.get(1) { self.p[vels(st >> 4)].push(*v) }
+    }
+}
+/// All parts, with the keys written in the way that seems best, and which that is.
+fn finish(mut o: Parts) -> Res<(u8, Vec<u8>)> {
+    let mut last = 0;
+    let diff: Vec<u8> = o.p[KEYS].iter().map(|k| k.wrapping_sub(std::mem::replace(&mut last, *k))).collect();
+    let mut keys = o.p[KEYS].iter();
+    let mut pairs = Vec::with_capacity(o.p[KEYS].len() * 2);
+    for &k in &o.p[KINDS] {
+        pairs.push(k);
+        if k != RAW && k < 0xf0 { pairs.extend(keys.next()) }
+    }
+    // (a quick try tells enough)
+    let size = |b: &[u8]| -> Res<usize> { Ok(xz(b, b.len(), 1, 1)?.len()) };
+    let kinds = size(&o.p[KINDS])?;
+    let sizes = [kinds + size(&diff)?, kinds + size(&o.p[KEYS])?, size(&pairs)?];
+    let how = (0..3).min_by_key(|i| sizes[*i]).unwrap() as u8;
+    match how {
+        DIFF => o.p[KEYS] = diff,
+        PAIRS => (o.p[KINDS], o.p[KEYS]) = (pairs, vec![]),
+        _ => {}
+    }
+    let mut all = vec![how];
+    for v in &o.p { put(&mut all, v.len()) }
+    for v in &o.p { all.extend_from_slice(v) }
+    Ok((how, all))
+}
+fn vels(kind: u8) -> usize {
+    match kind { 9 => VELS, 8 => OFFS, _ => CTLS }
+}
 
 pub fn put(o: &mut Vec<u8>, mut v: usize) {
     while v > 127 {
@@ -28,17 +99,19 @@ pub fn get(b: &mut &[u8]) -> Res<usize> {
     }
     Err("corrupt archive".into())
 }
-/// `r`, about `len` bytes, as an .xz stream.
-pub fn xz(r: impl Read, len: usize) -> Res<Vec<u8>> {
-    let mut o = LzmaOptions::new_preset(9 | PRESET_EXTREME)?;
+/// `r`, about `len` bytes, as an .xz stream. `pos` = 1 if every other byte is alike.
+pub fn xz(r: impl Read, len: usize, preset: u32, pos: u32) -> Res<Vec<u8>> {
+    let mut o = LzmaOptions::new_preset(preset)?;
     o.dict_size((len as u32).clamp(1 << 16, 1 << 30)); // no bigger than useful: the decoder allocates it
+    // (these bytes hardly depend on the one before)
+    o.literal_context_bits(1).position_bits(pos);
     let xz = Stream::new_stream_encoder(Filters::new().lzma2(&o), Check::Crc32)?;
     let mut out = vec![];
     liblzma::read::XzEncoder::new_stream(r, xz).read_to_end(&mut out)?;
     Ok(out)
 }
 
-/// The last few places each 24-byte string was seen at the start of an event.
+/// The last places each 24-byte string was seen at the start of an event.
 struct Table(Vec<[u32; WAYS]>);
 impl Table {
     fn at(&mut self, b: &[u8], p: usize) -> Option<&mut [u32; WAYS]> {
@@ -56,6 +129,23 @@ impl Table {
             e[0] = p as u32 + 1;
         }
     }
+}
+/// The longest match, with a small preference for a distance used just before: length, distance, which of those.
+fn longest(table: &mut Table, raw: &[u8], p: usize, end: usize, reps: &[usize; 3]) -> (usize, usize, usize) {
+    let (mut len, mut dist, mut src) = (0, 0, 3);
+    for (i, &r) in reps.iter().enumerate() {
+        if r == 0 || r > p { continue }
+        let l = same(raw, p - r, p, end);
+        if l > len { (len, dist, src) = (l, r, i) }
+    }
+    if let Some(e) = table.at(raw, p) {
+        for &q in e.iter().filter(|&&q| q > 0 && q as usize <= p) {
+            let q = q as usize - 1;
+            let l = same(raw, q, p, end);
+            if l > len + 16 * (src < 3) as usize { (len, dist, src) = (l, p - q, 3) }
+        }
+    }
+    (len, dist, src)
 }
 fn same(b: &[u8], q: usize, p: usize, end: usize) -> usize {
     let mut l = 0;
@@ -77,90 +167,128 @@ impl Read for Watched<'_> {
 }
 
 pub fn pack(raw: &[u8], units: &[Unit], tick: Tick) -> Res<Vec<u8>> {
-    let (mut runs, mut lens, mut dists, mut lits) = (vec![], vec![], vec![], vec![]);
+    let mut o = Parts::default();
     let mut table = Table(vec![[0; WAYS]; 1 << BITS]);
     let mut reps = [0usize; 3];
-    let (mut p, mut lit) = (0, 0); // lit = where the pending literals start
+    let (mut p, mut lit) = (0, 0); // lit = where the literals since the last match start
     let mut unit_end = 0;
     for u in units {
         unit_end += u.len;
         let track = u.cont || raw[p..unit_end].starts_with(b"MTrk");
-        if !track { p = unit_end; continue } // literal
-        if !u.cont { p = (p + 8).min(unit_end) }
+        let head = if !track { unit_end } else if u.cont { p } else { (p + 8).min(unit_end) };
+        o.raw(&raw[p..head]);
+        p = head;
         let mut st = 0u8;
         while p < unit_end {
-            // the longest match, with a small preference for a distance used just before
-            let (mut len, mut dist, mut src) = (0, 0, 3);
-            for (i, &r) in reps.iter().enumerate() {
-                if r == 0 || r > p { continue }
-                let l = same(raw, p - r, p, unit_end);
-                if l > len { (len, dist, src) = (l, r, i) }
-            }
-            if let Some(e) = table.at(raw, p) {
-                for &q in e.iter().filter(|&&q| q > 0 && q as usize <= p) {
-                    let q = q as usize - 1;
-                    let l = same(raw, q, p, unit_end);
-                    if l > len + 8 * (src < 3) as usize { (len, dist, src) = (l, p - q, 3) }
-                }
-            }
+            let (mut len, dist, src) = longest(&mut table, raw, p, unit_end, &reps);
             table.add(raw, p);
             // whole events only
-            let (start, limit) = (p, p + len);
-            while let Some(q) = next_event(&raw[..limit], p, &mut { st }) {
-                if len < MIN { break }
-                next_event(&raw[..limit], p, &mut st);
-                p = q;
-                // ponytail: only the start of a long match is indexed; its source already is
-                if p < limit && p - start < 4096 { table.add(raw, p) }
+            if (MIN..4096).contains(&len) {
+                // is there a better one an event later?
+                if let Some(q) = next_event(&raw[..unit_end], p, &mut { st }) {
+                    let next = longest(&mut table, raw, q, unit_end, &reps);
+                    if next.0 > len + 4 { len = 0 }
+                }
+            }
+            let (start, limit, mut s) = (p, p + len, st);
+            if len >= MIN {
+                while let Some(q) = next_event(&raw[..limit], p, &mut { s }) {
+                    next_event(&raw[..limit], p, &mut s);
+                    p = q;
+                    // ponytail: only the start of a long match is indexed; its source already is
+                    if p < limit && p - start < 4096 { table.add(raw, p) }
+                }
             }
             if p - start >= MIN {
-                put(&mut runs, start - lit);
-                put(&mut lens, p - start - MIN);
-                put(&mut dists, if src < 3 { src } else { dist + 2 });
-                lits.extend_from_slice(&raw[lit..start]);
-                lit = p;
+                put(&mut o.p[RUNS], start - lit);
+                put(&mut o.p[LENS], p - start - MIN);
+                o.p[DISTS].extend((if src < 3 { src } else { dist + 2 } as u32).to_be_bytes());
+                (lit, st) = (p, s);
                 reps.copy_within(0..src.min(2), 1);
                 reps[0] = dist;
-            } else if p == start {
-                p = next_event(&raw[..unit_end], p, &mut st).unwrap_or(unit_end);
+            } else {
+                let next = next_event(&raw[..unit_end], start, &mut st);
+                p = next.unwrap_or(unit_end);
+                if next.is_some() { o.event(&raw[start..p], st) } else { o.raw(&raw[start..p]) }
             }
         }
     }
-    lits.extend_from_slice(&raw[lit..]);
-    let mut all = vec![];
-    let parts = [runs, lens, dists, lits];
-    for v in &parts { put(&mut all, v.len()) }
-    for v in &parts { all.extend_from_slice(v) }
-    xz(Watched { left: &all, all: all.len(), raw: raw.len(), told: 0, tick }, all.len())
+    let (how, all) = finish(o)?;
+    xz(Watched { left: &all, all: all.len(), raw: raw.len(), told: 0, tick }, all.len(), 9 | PRESET_EXTREME, (how == PAIRS) as u32)
 }
+
+/// The parts, as they are used up.
+struct Left<'a> { p: [&'a [u8]; PARTS], how: u8, key: u8 }
+impl<'a> Left<'a> {
+    #[inline(always)]
+    fn byte(&mut self, part: usize) -> Res<u8> {
+        let (&x, rest) = self.p[part].split_first().ok_or(BAD)?;
+        self.p[part] = rest;
+        Ok(x)
+    }
+    fn bytes(&mut self, part: usize, n: usize) -> Res<&'a [u8]> {
+        let (x, rest) = self.p[part].split_at_checked(n).ok_or(BAD)?;
+        self.p[part] = rest;
+        Ok(x)
+    }
+    /// Events that are `n` bytes in all.
+    fn literals(&mut self, out: &mut Vec<u8>, n: usize) -> Res<()> {
+        let end = out.len() + n;
+        while out.len() < end {
+            let kind = self.byte(KINDS)?;
+            if kind == RAW {
+                let n = get(&mut self.p[REST])?;
+                if n > end - out.len() { return Err(BAD.into()) }
+                out.extend_from_slice(self.bytes(REST, n)?);
+                continue;
+            }
+            loop {
+                let x = self.byte(DELTAS)?;
+                out.push(x);
+                if x < 128 { break }
+            }
+            if kind >= 128 { out.push(kind) }
+            if kind >= 0xf0 {
+                let n = varlen(self.p[REST], (kind == 0xff) as usize).and_then(|(l, p)| p.checked_add(l)).ok_or(BAD)?;
+                if n > end.saturating_sub(out.len()) { return Err(BAD.into()) }
+                out.extend_from_slice(self.bytes(REST, n)?);
+                continue;
+            }
+            let key = self.byte(if self.how == PAIRS { KINDS } else { KEYS })?;
+            self.key = if self.how == DIFF { self.key.wrapping_add(key) } else { key };
+            out.push(self.key);
+            let kind = if kind >= 128 { kind >> 4 } else { kind };
+            if !matches!(kind, 0xc | 0xd) { out.push(self.byte(vels(kind))?) }
+        }
+        if out.len() == end { Ok(()) } else { Err(BAD.into()) }
+    }
+}
+const BAD: &str = "corrupt block";
 
 /// `out`: a used buffer, to be filled again.
 pub fn unpack(comp: &[u8], len: usize, mut out: Vec<u8>) -> Res<Vec<u8>> {
-    let bad = "corrupt block";
     let mut all = vec![];
     // no honest block is bigger than this inside
-    liblzma::bufread::XzDecoder::new(comp).take(len as u64 * 2 + 1024).read_to_end(&mut all)?;
-    let mut b = &all[..];
-    let n = [get(&mut b)?, get(&mut b)?, get(&mut b)?, get(&mut b)?];
-    let mut part = |n: usize| -> Res<&[u8]> {
-        let (x, rest) = b.split_at_checked(n).ok_or(bad)?;
-        b = rest;
-        Ok(x)
-    };
-    let (mut runs, mut lens, mut dists, mut lits) = (part(n[0])?, part(n[1])?, part(n[2])?, part(n[3])?);
+    liblzma::bufread::XzDecoder::new(comp).take(len as u64 * 4 + 1024).read_to_end(&mut all)?;
+    let (&how, mut b) = all.split_first().ok_or(BAD)?;
+    if !matches!(how, DIFF | PLAIN | PAIRS) { return Err(BAD.into()) }
+    let mut sizes = [0; PARTS];
+    for n in &mut sizes { *n = get(&mut b)? }
+    let mut left = Left { p: [&[]; PARTS], how, key: 0 };
+    for (p, n) in left.p.iter_mut().zip(sizes) { (*p, b) = b.split_at_checked(n).ok_or(BAD)? }
     out.clear();
-    out.reserve_exact(len);
+    out.reserve_exact(len + 16); // (events may go over the end before that is noticed)
     let mut reps = [0usize; 3];
-    while !runs.is_empty() {
-        let (x, rest) = lits.split_at_checked(get(&mut runs)?).ok_or(bad)?;
-        lits = rest;
-        let mut l = get(&mut lens)? + MIN;
-        let d = get(&mut dists)?;
+    while !left.p[RUNS].is_empty() {
+        let n = get(&mut left.p[RUNS])?;
+        let mut l = get(&mut left.p[LENS])? + MIN;
+        let d = u32::from_be_bytes(left.bytes(DISTS, 4)?.try_into()?) as usize;
+        if out.len() + n + l > len { return Err(BAD.into()) }
+        left.literals(&mut out, n)?;
         let dist = if d < 3 { reps[d] } else { d - 2 };
         reps.copy_within(0..d.min(2), 1);
         reps[0] = dist;
-        if out.len() + x.len() + l > len || dist == 0 || dist > out.len() + x.len() { return Err(bad.into()) }
-        out.extend_from_slice(x);
+        if dist == 0 || dist > out.len() { return Err(BAD.into()) }
         // a match may overlap itself: what is copied doubles each round
         let from = out.len() - dist;
         while l > 0 {
@@ -169,7 +297,7 @@ pub fn unpack(comp: &[u8], len: usize, mut out: Vec<u8>) -> Res<Vec<u8>> {
             l -= n;
         }
     }
-    if out.len() + lits.len() != len { return Err(bad.into()) }
-    out.extend_from_slice(lits);
+    let n = len - out.len();
+    left.literals(&mut out, n)?;
     Ok(out)
 }

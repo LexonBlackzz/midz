@@ -1,4 +1,4 @@
-//! The first max mode, only to unpack archives made with it (digits '1' and '4').
+//! What early versions made, only to unpack it: max blocks (digits '1' and '4'), and fast ones ('2' and '3').
 use super::*;
 
 const NCTX: usize = 16;
@@ -574,4 +574,43 @@ pub fn unpack(comp: &[u8], units: &[Unit], raw: &mut [u8], tick: Tick) -> Res<()
         p += u.len;
     }
     Ok(())
+}
+/// A fast block: literal bytes before each match | match lengths - 64 | sources | literals. `out`: a used buffer.
+pub fn unpack_fast(comp: &[u8], len: usize, mut out: Vec<u8>) -> Res<Vec<u8>> {
+    let bad = "corrupt block";
+    let mut all = vec![];
+    // no honest block is bigger than this inside
+    liblzma::bufread::XzDecoder::new(comp).take(len as u64 * 2 + 1024).read_to_end(&mut all)?;
+    let mut b = &all[..];
+    let n = [get(&mut b)?, get(&mut b)?, get(&mut b)?, get(&mut b)?];
+    let mut part = |n: usize| -> Res<&[u8]> {
+        let (x, rest) = b.split_at_checked(n).ok_or(bad)?;
+        b = rest;
+        Ok(x)
+    };
+    let (mut runs, mut lens, mut dists, mut lits) = (part(n[0])?, part(n[1])?, part(n[2])?, part(n[3])?);
+    out.clear();
+    out.reserve_exact(len);
+    let mut reps = [0usize; 3];
+    while !runs.is_empty() {
+        let (x, rest) = lits.split_at_checked(get(&mut runs)?).ok_or(bad)?;
+        lits = rest;
+        let mut l = get(&mut lens)? + 64;
+        let d = get(&mut dists)?;
+        let dist = if d < 3 { reps[d] } else { d - 2 };
+        reps.copy_within(0..d.min(2), 1);
+        reps[0] = dist;
+        if out.len() + x.len() + l > len || dist == 0 || dist > out.len() + x.len() { return Err(bad.into()) }
+        out.extend_from_slice(x);
+        // a match may overlap itself: what is copied doubles each round
+        let from = out.len() - dist;
+        while l > 0 {
+            let n = l.min(out.len() - from);
+            out.extend_from_within(from..from + n);
+            l -= n;
+        }
+    }
+    if out.len() + lits.len() != len { return Err(bad.into()) }
+    out.extend_from_slice(lits);
+    Ok(out)
 }

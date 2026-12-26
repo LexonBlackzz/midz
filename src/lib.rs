@@ -1,8 +1,8 @@
 //! midz: compressed archive format for (black) MIDIs. Multithreaded, seekable and streamable.
 //!
-//!   "MIDZ", '3' (fast) or '5' (max), u32 index size, u64 index hash, index, blocks...
+//!   "MIDZ", '6' (fast) or '5' (max), u32 index size, u64 index hash, index, blocks...
 //!   FORMAT.md has the details, for whoever wants to write their own reader.
-//!   ('1', '2' and '4' are from early versions. They are still read.)
+//!   ('1' to '4' are from early versions. They are still read.)
 //!
 //! The index lists every file's tracks, their sizes, and which block they sit in; track starts are the
 //! running sums. Identical tracks are stored once. Blocks decode independently of each other.
@@ -22,7 +22,7 @@ use fast::{get, put};
 /// Called from any thread with a number of raw bytes just dealt with.
 pub type Tick<'a> = &'a (dyn Fn(u64) + Sync);
 pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
-pub const MAGIC: &[u8; 4] = b"MIDZ"; // then '3' = fast (LZMA2), '5' = max (context mixing)
+pub const MAGIC: &[u8; 4] = b"MIDZ"; // then '6' = fast (LZMA2), '5' = max (context mixing)
 pub const BLOCK: usize = 64; // default MiB of raw MIDI per block; bigger = smaller archive, less parallel
 const MINRUN: u32 = 12; // matched bytes needed before we bother coding a run
 const LONG: usize = 24; // bytes hashed by the long / short match finders
@@ -993,7 +993,7 @@ fn pack_block(raw: &mut [u8], units: &[Unit], fast: bool, tick: Tick) -> Res<Vec
 fn unpack_block(comp: &[u8], units: &[Unit], want: Option<u64>, ix: &Index, mut raw: Vec<u8>, tick: Tick) -> Res<Vec<u8>> {
     let len = units.iter().map(|u| u.len).sum();
     if ix.fast {
-        let raw = fast::unpack(comp, len, raw)?;
+        let raw = if ix.old { old::unpack_fast(comp, len, raw)? } else { fast::unpack(comp, len, raw)? };
         tick(len as u64);
         return if want.is_none_or(|h| hash(&raw) == h) { Ok(raw) } else { Err("block checksum mismatch".into()) };
     }
@@ -1015,7 +1015,7 @@ fn unpack_block(comp: &[u8], units: &[Unit], want: Option<u64>, ix: &Index, mut 
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Index {
     pub fast: bool,
-    pub old: bool, // packed with an early max mode
+    pub old: bool, // packed by an early version
     pub files: Vec<(String, Vec<u32>)>, // name, and the unit numbers it is made of (repeats = duplicate tracks)
     pub units: Vec<Unit>,
     pub blocks: Vec<(usize, usize, u64)>, // units in block, compressed size, hash of raw bytes
@@ -1069,7 +1069,7 @@ impl Index {
                 new += (u == new) as u32;
             }
         }
-        fast::xz(&v[..], v.len())
+        fast::xz(&v[..], v.len(), 9, 0)
     }
     fn parse(v: &[u8]) -> Res<Index> {
         let bad = "corrupt index";
@@ -1155,12 +1155,12 @@ impl Index {
     pub fn read(r: &mut dyn Read) -> Res<Index> {
         let mut m = [0u8; 17];
         r.read_exact(&mut m)?;
-        if m[..4] != MAGIC[..] || !matches!(m[4], b'1'..=b'5') { return Err("not a midz archive".into()) }
+        if m[..4] != MAGIC[..] || !matches!(m[4], b'1'..=b'6') { return Err("not a midz archive".into()) }
         let mut v = vec![];
         Read::take(&mut *r, u32::from_le_bytes(m[5..9].try_into()?) as u64).read_to_end(&mut v)?;
         if hash(&v) != u64::from_le_bytes(m[9..17].try_into()?) { return Err("index checksum mismatch".into()) }
         let ix = if m[4] < b'3' { Index::old(&mut Ac::dec(&v[..]))? } else { Index::parse(&v)? };
-        Ok(Index { fast: matches!(m[4], b'2' | b'3'), old: matches!(m[4], b'1' | b'4'), ..ix })
+        Ok(Index { fast: matches!(m[4], b'2' | b'3' | b'6'), old: m[4] < b'5', ..ix })
     }
 }
 
@@ -1278,7 +1278,7 @@ pub fn pack(files: Vec<(String, Box<dyn Read + '_>)>, out: &mut dyn Write, size:
     let v = ix.write()?;
     ix.fast = fast;
     out.write_all(MAGIC)?;
-    out.write_all(if fast { b"3" } else { b"5" })?;
+    out.write_all(if fast { b"6" } else { b"5" })?;
     out.write_all(&(v.len() as u32).to_le_bytes())?;
     out.write_all(&hash(&v).to_le_bytes())?;
     out.write_all(&v)?;
@@ -1563,7 +1563,8 @@ mod tests {
         let mut broken = midi.clone();
         for _ in 0..500 { let i = rnd() % broken.len(); broken[i] = rnd() as u8 }
         let big = mk(&trk.iter().copied().cycle().take(5 << 20).collect::<Vec<_>>()); // several blocks
-        let all = [midi.clone(), vec![], vec![7], noise, broken, midi[..midi.len() - 77].to_vec(), big, midi];
+        let cut_off = [head.clone(), mk(&[0x40, 0x90, 60, 1, 0x3d, 0xf0]), mk(&[0, 0xff]), mk(&[1, 0xff, 1, 9, 9]), mk(&[0x81])].concat();
+        let all = [midi.clone(), vec![], vec![7], cut_off, noise, broken, midi[..midi.len() - 77].to_vec(), big, midi];
         for fast in [false, true] {
             let n = trip(&all, fast);
             assert!(n < 80_000, "{n}");
@@ -1594,12 +1595,13 @@ mod tests {
             assert!(v == v_ && w == w_ && w2 == w2_, "{i}");
         }
     }
-    /// Archives from the first max mode are still read.
+    /// Archives from the first versions are still read.
     #[test]
-    fn old_max() {
-        let arc = include_bytes!("../tests/old_max.midz");
-        let mut v = vec![];
-        Reader::new(&arc[..], 0, 2).unwrap().read_to_end(&mut v).unwrap();
-        assert_eq!((v.len(), hash(&v)), (67238, 4689448489208279269));
+    fn old_archives() {
+        for arc in [&include_bytes!("../tests/old_max.midz")[..], include_bytes!("../tests/old_fast.midz")] {
+            let mut v = vec![];
+            Reader::new(arc, 0, 2).unwrap().read_to_end(&mut v).unwrap();
+            assert_eq!((v.len(), hash(&v)), (67238, 4689448489208279269));
+        }
     }
 }

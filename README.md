@@ -4,13 +4,13 @@ Compressed archive format for MIDI files, built for black MIDIs. Lossless for an
 
 | MIDI | Raw | 7z | midz | midz max (`-m`) |
 |---|---|---|---|---|
-| Septette for the Dead Princess, Sink LAST V Merger Update | 142 GB | 140.3 MB* | 1.61 MB | 0.76 MB |
-| Quazar of Sanxion - Funky Stars Final Merged | 28.2 GB | 18.5 MB* | 3.55 MB | 1.69 MB |
-| The Nuker 3 F3 | 4.24 GB | 5.95 MB | 3.91 MB | 2.17 MB |
-| The Nuker 2 - Final 1 | 1.14 GB | 4.17 MB | 3.16 MB | 1.82 MB |
-| Hypernova | 498 MB | 9.45 MB | 8.40 MB | 6.85 MB |
+| Septette for the Dead Princess, Sink LAST V Merger Update | 142 GB | 140.3 MB* | 0.94 MB | 0.76 MB |
+| Quazar of Sanxion - Funky Stars Final Merged | 28.2 GB | 18.5 MB* | 2.05 MB | 1.69 MB |
+| The Nuker 3 F3 | 4.24 GB | 5.95 MB | 3.19 MB | 2.17 MB |
+| The Nuker 2 - Final 1 | 1.14 GB | 4.17 MB | 2.33 MB | 1.82 MB |
+| Hypernova | 498 MB | 9.45 MB | 8.21 MB | 6.85 MB |
 
-midz sizes are with `-b192`; the default `-b64` is 12-16% bigger on the last three and needs less RAM. Every archive was decoded again and matched the original.
+midz sizes are with `-b192`; the default `-b64` is 9-15% bigger on the last three, half as big again on Funky Stars, and needs less RAM. Every archive was decoded again and matched the original.
 
 \* The 7z as it was shared; the others are `7z -mx=9 -md=256m`.
 
@@ -30,7 +30,7 @@ As a library, `midz::Reader::new(file, 0, threads)` gives a file's MIDI bytes as
 
 **Other languages:** [FORMAT.md](FORMAT.md) has all you need to write your own reader for the default (fast) archives, and [examples/midz.py](examples/midz.py) is a small one in plain Python.
 
-How it works: identical tracks are stored once, and the rest is cut into independent blocks. By default, long repeats of any length are cut out of each block and LZMA2 packs what is left (`src/fast.rs`). With `-m`, a MIDI parser predicts each event, such as which sounding notes are due to end, and a context-mixing coder stores only the surprises.
+How it works: identical tracks are stored once, and the rest is cut into independent blocks. By default, long repeats of any length are cut out of each block, what is left is sorted (all times together, all keys, all velocities), and LZMA2 packs it (`src/fast.rs`). With `-m`, a MIDI parser predicts each event, such as which sounding notes are due to end, and a context-mixing coder stores only the surprises.
 
 Known weak spot: whole blocks are held in RAM while loading, one per thread. `Reader` with 2 or 3 threads is enough for fast archives.
 
