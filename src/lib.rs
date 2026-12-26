@@ -1618,6 +1618,37 @@ mod tests {
         }
     }
 
+    /// Max mode packs to the very same bytes on every machine, or an archive from one couldn't be unpacked on another.
+    /// (If this fails because the model was changed on purpose, older archives can't be read any more: that needs a
+    /// new version, see `MAGIC`.)
+    #[test]
+    fn same_bytes_on_every_machine() {
+        let mut rnd = random(3);
+        let mut trks: Vec<Vec<u8>> = vec![];
+        for kind in 0..8 {
+            let (mut t, mut key) = (vec![], 60);
+            for i in 0..12_000 {
+                let on = 0x90 | kind as u8;
+                match kind {
+                    0 => t.extend([(i % 3) as u8, on, 30 + (i * 7 % 60) as u8, 100 - (i % 40) as u8]), // regular,
+                    1 => { key = (key + rnd(5) + 126) % 128; t.extend([rnd(4) as u8, on, key as u8, (rnd(2) * 80) as u8]) } // wandering,
+                    2 => t.extend([0x81, rnd(128) as u8, 0x80 | rnd(64) as u8, rnd(128) as u8, rnd(128) as u8].iter().map(|b| if *b >= 0xc0 { 0x90 } else { *b })), // random,
+                    3 => { if i % 500 == 0 { t.push(0); t.push(on) } else { t.push(0) } t.extend([(i % 128) as u8, (i / 100 % 128) as u8]) } // without status bytes,
+                    4 => t.extend([0, 0xe4, rnd(3) as u8, (i % 128) as u8, 0, 0xc4, rnd(9) as u8, 0, 0xff, 1, 2, b'a', rnd(256) as u8]), // other events,
+                    5 => t.push(rnd(256) as u8), // nonsense,
+                    _ => { let (from, n) = (rnd(trks[1].len() - 21_000) & !3, 40 << rnd(10)); t.extend_from_slice(&trks[1][8 + from..8 + from + n]); if t.len() > 200_000 { break } } // repeats
+                }
+            }
+            trks.push([b"MTrk", &(t.len() as u32).to_be_bytes()[..], &t].concat());
+        }
+        let midi = [&b"MThd\0\0\0\x06\0\x01\0\x08\x03\xc0"[..], &trks.concat()].concat();
+        let mut arc = vec![];
+        let ix = pack(vec![("a".into(), Box::new(&midi[..]) as Box<dyn Read>)], &mut arc, 1 << 20, 1, false, &|_| ()).unwrap();
+        let blocks = &arc[arc.len() - ix.blocks.iter().map(|b| b.1).sum::<usize>()..];
+        println!("{} bytes, {} packed", midi.len(), blocks.len());
+        assert_eq!((hash(&midi), hash(blocks)), (4232578996147553302, 13329833038790701753));
+    }
+
     /// Fails if `f` takes suspiciously long: threads that wait for each other wait forever.
     fn soon(round: u64, f: impl FnOnce() + Send + 'static) {
         let (done, wait) = std::sync::mpsc::channel();
