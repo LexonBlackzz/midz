@@ -27,3 +27,5 @@ How it works: identical tracks are stored once. The rest is cut into independent
 Known weak spots: RAM per thread, and speed on dense, varied songs (Hypernova takes minutes each way).
 
 The format may still change. It is meant for MIDIs only: on other data, zip and 7z do better.
+
+License: BSD-3-Clause.
