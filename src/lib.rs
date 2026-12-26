@@ -1281,6 +1281,8 @@ impl Piece {
         self.from = (self.from + n).min(self.to);
         self
     }
+    /// It and what is behind it in the block, at most `n` bytes: for whoever reads a few at once.
+    pub fn and_behind(&self, n: usize) -> &[u8] { &self.block.bytes[self.from..(self.to + n).min(self.block.bytes.len())] }
 }
 impl std::ops::Deref for Piece {
     type Target = [u8];
