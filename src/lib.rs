@@ -772,14 +772,15 @@ fn pack_block(raw: &mut [u8], units: &[Unit], fast: bool, tick: Tick) -> Res<Vec
     }
     Ok(out)
 }
-fn unpack_block(comp: &[u8], units: &[Unit], want: u64, fast: bool, tick: Tick) -> Res<Vec<u8>> {
+fn unpack_block(comp: &[u8], units: &[Unit], want: u64, fast: bool, mut raw: Vec<u8>, tick: Tick) -> Res<Vec<u8>> {
     let len = units.iter().map(|u| u.len).sum();
     if fast {
-        let raw = fast::unpack(comp, len)?;
+        let raw = fast::unpack(comp, len, raw)?;
         tick(len as u64);
         return if hash(&raw) == want { Ok(raw) } else { Err("block checksum mismatch".into()) };
     }
-    let mut raw = vec![0; len];
+    raw.clear();
+    raw.resize(len, 0);
     let mut c = Codec::new(Ac::dec(comp));
     let mut p = 0;
     for &u in units {
@@ -1076,16 +1077,21 @@ pub fn stream_work(ix: &Index, order: &[u32]) -> u64 {
 }
 type Decoded = Result<Arc<Vec<u8>>, String>;
 /// Hand the raw bytes of each unit in `order` to `sink`, in order, decoding blocks in parallel ahead of it.
+/// At most `threads` blocks are in memory (one more if not `fast`), besides those a later repeat of a track needs.
 /// `tick` adds up to `stream_work`. Reads `r` strictly forwards, so it may be a pipe or a socket.
 pub fn stream(ix: &Index, r: &mut (dyn Read + Send), order: &[u32], threads: usize, tick: Tick, mut sink: impl FnMut(&[u8]) -> Res<()>) -> Res<()> {
     let at = ix.places();
     let mut last = vec![0usize; ix.blocks.len()]; // 1 + last position in `order` needing the block
     for (i, &u) in order.iter().enumerate() { last[at[u as usize].0] = i + 1 }
+    // Small blocks take long, some much longer than others: one more keeps the threads busy.
+    let most = threads.max(1) + !ix.fast as usize;
     let mut start = vec![0];
     for b in &ix.blocks { start.push(start.last().unwrap() + b.0) }
     // (blocks decoded and still needed, block the sink is at, stop); keeps workers from running far ahead
     let ready: Mutex<(HashMap<usize, Decoded>, usize, bool)> = Mutex::new((HashMap::new(), 0, false));
     let cv = Condvar::new();
+    // Blocks' memory to use again: getting it anew from the system takes longer than filling it.
+    let spare: Mutex<Vec<Vec<u8>>> = Mutex::default();
     let src = Mutex::new((r, 0usize));
     std::thread::scope(|s| {
         for _ in 0..threads {
@@ -1101,12 +1107,13 @@ pub fn stream(ix: &Index, r: &mut (dyn Read + Send), order: &[u32], threads: usi
                 };
                 {
                     let mut st = ready.lock().unwrap();
-                    while !st.2 && i > st.1 + threads { st = cv.wait(st).unwrap() }
+                    while !st.2 && i >= st.1 + most { st = cv.wait(st).unwrap() }
                     if st.2 { return }
                 }
                 drop(g);
+                let buf = spare.lock().unwrap().pop().unwrap_or_default();
                 let d = match comp {
-                    Ok(c) => unpack_block(&c, &ix.units[start[i]..start[i + 1]], ix.blocks[i].2, ix.fast, tick).map_err(|e| format!("block {i}: {e}")),
+                    Ok(c) => unpack_block(&c, &ix.units[start[i]..start[i + 1]], ix.blocks[i].2, ix.fast, buf, tick).map_err(|e| format!("block {i}: {e}")),
                     Err(e) => Err(e.to_string()),
                 };
                 ready.lock().unwrap().0.insert(i, d.map(Arc::new));
@@ -1124,7 +1131,10 @@ pub fn stream(ix: &Index, r: &mut (dyn Read + Send), order: &[u32], threads: usi
                 };
                 sink(&raw[o..o + ix.units[u as usize].len])?;
                 tick(ix.units[u as usize].len as u64);
-                if last[b] == n + 1 { ready.lock().unwrap().0.remove(&b); }
+                if last[b] == n + 1 {
+                    ready.lock().unwrap().0.remove(&b);
+                    spare.lock().unwrap().extend(Arc::try_unwrap(raw));
+                }
             }
             Ok(())
         };

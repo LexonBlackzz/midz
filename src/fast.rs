@@ -134,7 +134,8 @@ pub fn pack(raw: &[u8], units: &[Unit], tick: Tick) -> Res<Vec<u8>> {
     xz(Watched { left: &all, all: all.len(), raw: raw.len(), told: 0, tick }, all.len())
 }
 
-pub fn unpack(comp: &[u8], len: usize) -> Res<Vec<u8>> {
+/// `out`: a used buffer, to be filled again.
+pub fn unpack(comp: &[u8], len: usize, mut out: Vec<u8>) -> Res<Vec<u8>> {
     let bad = "corrupt block";
     let mut all = vec![];
     // no honest block is bigger than this inside
@@ -147,7 +148,8 @@ pub fn unpack(comp: &[u8], len: usize) -> Res<Vec<u8>> {
         Ok(x)
     };
     let (mut runs, mut lens, mut dists, mut lits) = (part(n[0])?, part(n[1])?, part(n[2])?, part(n[3])?);
-    let mut out = Vec::with_capacity(len);
+    out.clear();
+    out.reserve_exact(len);
     let mut reps = [0usize; 3];
     while !runs.is_empty() {
         let (x, rest) = lits.split_at_checked(get(&mut runs)?).ok_or(bad)?;
