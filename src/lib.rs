@@ -15,13 +15,18 @@ use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 
 mod fast;
-use fast::{get, put};
+use fast::{get, put, unxz};
 
 /// Called from any thread with a number of raw bytes just dealt with.
 pub type Tick<'a> = &'a (dyn Fn(u64) + Sync);
 pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
 pub const MAGIC: &[u8; 5] = b"MIDZ1"; // with the version; then 'f' = fast (LZMA2), 'm' = max (context mixing)
 pub const BLOCK: usize = 64; // default MiB of raw MIDI per block; bigger = smaller archive, less parallel
+pub const MOST: usize = 512; // and at most
+// A tiny file can claim to be anything. These keep what it does to memory within bounds:
+const INDEX: u64 = 16 << 20; // bytes in an index (a song of 142 GB has 120 KB)
+const ROOM: u64 = 4 << 30; // memory for the blocks unpacked at a time (but one always is),
+const KEPT: u64 = if cfg!(test) { 20_000 } else { 4 << 30 }; // and for those kept until a track comes again (a quarter of it in a `Reader`). More are unpacked again then.
 const MINRUN: u32 = 12; // matched bytes needed before we bother coding a run
 const LONG: usize = 24; // bytes hashed by the long / short match finders
 const SHORT: usize = 8;
@@ -1038,8 +1043,8 @@ impl Index {
             Track { start: start - len, len, same_as, units }
         }).collect()
     }
-    /// The index as it is stored: varints, packed as .xz (see FORMAT.md).
-    fn write(&self) -> Res<Vec<u8>> {
+    /// What an archive begins with: magic, size and hash of the index, and that: varints, packed as .xz (see FORMAT.md).
+    pub fn write(&self) -> Res<Vec<u8>> {
         let mut v = vec![];
         put(&mut v, self.units.len());
         for u in &self.units { put(&mut v, u.len * 2 + u.cont as usize) }
@@ -1060,12 +1065,13 @@ impl Index {
                 new += (u == new) as u32;
             }
         }
-        fast::xz(&v[..], v.len(), 9, 0)
+        if v.len() as u64 > INDEX { return Err("too many tracks for one archive".into()) }
+        let v = fast::xz(&v[..], v.len(), 9, 0)?;
+        Ok([&MAGIC[..], if self.fast { b"f" } else { b"m" }, &(v.len() as u32).to_le_bytes(), &hash(&v).to_le_bytes(), &v].concat())
     }
     fn parse(v: &[u8]) -> Res<Index> {
         let bad = "corrupt index";
-        let mut all = vec![];
-        liblzma::bufread::XzDecoder::new(v).take(1 << 30).read_to_end(&mut all)?;
+        let all = unxz(v, INDEX, 80 << 20)?;
         let mut b = &all[..];
         let mut ix = Index::default();
         for _ in 0..get(&mut b)? {
@@ -1078,7 +1084,9 @@ impl Index {
             let (h, rest) = b.split_first_chunk().ok_or(bad)?;
             b = rest;
             ix.blocks.push((n, size, u64::from_le_bytes(*h)));
+            let from = ix.units.len() - left;
             left = left.checked_sub(n).ok_or(bad)?;
+            if ix.units[from..from + n].iter().map(|u| u.len as u64).sum::<u64>() > (MOST as u64) << 20 { return Err("a block is too big".into()) }
         }
         let mut new = 0;
         for _ in 0..get(&mut b)? {
@@ -1091,7 +1099,8 @@ impl Index {
                 if u >= ix.units.len() { return Err(bad.into()) }
                 us.push(u as u32);
             }
-            ix.files.push((String::from_utf8(name.to_vec())?, us));
+            // (names get printed, and a terminal obeys control characters)
+            ix.files.push((std::str::from_utf8(name)?.replace(char::is_control, "_"), us));
         }
         if left != 0 { return Err(bad.into()) }
         Ok(ix)
@@ -1211,6 +1220,7 @@ impl Packer<'_> {
 }
 /// Compress `files` (name, reader). `tick` adds up to their total size. The archive is small, so it is built in memory and the index goes first.
 pub fn pack(files: Vec<(String, Box<dyn Read + '_>)>, out: &mut dyn Write, size: usize, threads: usize, fast: bool, tick: Tick) -> Res<Index> {
+    let size = size.min(MOST << 20);
     let (send, recv) = sync_channel::<(usize, Vec<u8>, Vec<Unit>)>(1);
     let recv = Mutex::new(recv);
     let done = Mutex::new(BTreeMap::new());
@@ -1231,13 +1241,8 @@ pub fn pack(files: Vec<(String, Box<dyn Read + '_>)>, out: &mut dyn Write, size:
     })?;
     let done = done.into_inner().unwrap();
     for (b, c) in ix.blocks.iter_mut().zip(done.values()) { b.1 = c.len() }
-    let v = ix.write()?;
     ix.fast = fast;
-    out.write_all(MAGIC)?;
-    out.write_all(if fast { b"f" } else { b"m" })?;
-    out.write_all(&(v.len() as u32).to_le_bytes())?;
-    out.write_all(&hash(&v).to_le_bytes())?;
-    out.write_all(&v)?;
+    out.write_all(&ix.write()?)?;
     for c in done.values() { out.write_all(c)? }
     out.flush()?;
     Ok(ix)
@@ -1290,6 +1295,13 @@ impl std::ops::Deref for Piece {
 }
 
 type Decoded = Result<Arc<Block>, String>;
+#[derive(Default)]
+struct Ready {
+    blocks: HashMap<usize, Decoded>, // unpacked and still needed
+    far: usize, // the furthest one asked for
+    n: usize,   // the last unit asked for
+    packed: HashMap<usize, Vec<u8>>, // those needed again after a later one, as they were in the archive
+}
 /// Units on their way out of an archive: threads run `work`, and `take` gives the units in order.
 struct Flow {
     ix: Index,
@@ -1299,20 +1311,32 @@ struct Flow {
     start: Vec<usize>, // first unit of each block
     most: usize,       // blocks in memory
     check: bool,       // compare each block with its hash even if its .xz has a checksum
-    ready: Mutex<(HashMap<usize, Decoded>, usize)>, // unpacked blocks still needed, and the furthest one asked for
+    again: Vec<Vec<usize>>, // where in `order` it is needed, if that is after a later one
+    kept: u64,
+    ready: Mutex<Ready>,
     cv: Condvar,
     pool: Arc<Pool>,
 }
 impl Flow {
-    fn new(ix: Index, order: Vec<u32>, threads: usize, check: bool) -> Flow {
+    fn new(ix: Index, order: Vec<u32>, threads: usize, check: bool, kept: u64) -> Flow {
         let at = ix.places();
         let mut last = vec![0; ix.blocks.len()];
-        for (i, &u) in order.iter().enumerate() { last[at[u as usize].0] = i + 1 }
+        let (mut again, mut far) = (vec![vec![]; ix.blocks.len()], 0);
+        for (i, &u) in order.iter().enumerate() {
+            let b = at[u as usize].0;
+            last[b] = i + 1;
+            if b < far { again[b].push(i) }
+            far = far.max(b);
+        }
         let mut start = vec![0];
         for b in &ix.blocks { start.push(start.last().unwrap() + b.0) }
         // Small blocks take long, some much longer than others: one more keeps the threads busy.
         let most = threads.max(1) + !ix.fast as usize;
-        Flow { ix, order, at, last, start, most, check, ready: Mutex::default(), cv: Condvar::new(), pool: Arc::default() }
+        // (what one can take: fast, twice as much as comes out is in its .xz, and that needs as much again)
+        let big = start.windows(2).map(|w| ix.units[w[0]..w[1]].iter().map(|u| u.len as u64).sum::<u64>()).max().unwrap_or(0);
+        let need = if ix.fast { big * 5 } else { big + (100 << 20) };
+        let most = most.min((ROOM / need.max(1)).max(1) as usize);
+        Flow { ix, order, at, last, start, most, check, again, kept, ready: Mutex::default(), cv: Condvar::new(), pool: Arc::default() }
     }
     fn work(&self, src: &Mutex<(impl Read, usize)>, tick: Tick) {
         loop {
@@ -1325,7 +1349,7 @@ impl Flow {
                 let e = Read::take(&mut g.0, self.ix.blocks[i].1 as u64).read_to_end(&mut comp);
                 if self.last[i] > 0 { break (i, e.map(|_| comp)) }
             };
-            let mut block = {
+            let block = {
                 let mut st = self.pool.st.lock().unwrap();
                 while !st.stop && st.live >= self.most + st.passed { st = self.pool.cv.wait(st).unwrap() }
                 if st.stop { return }
@@ -1333,16 +1357,42 @@ impl Flow {
                 Block { bytes: st.spare.pop().unwrap_or_default(), pool: self.pool.clone() }
             };
             drop(g);
-            let d = comp.map_err(|e| e.to_string()).and_then(|c| {
-                // byte 7 of an .xz names its checksum, 0 = none
-                let want = (self.check || !self.ix.fast || c.get(7) == Some(&0)).then_some(self.ix.blocks[i].2);
-                let units = &self.ix.units[self.start[i]..self.start[i + 1]];
-                block.bytes = unpack_block(&c, units, want, self.ix.fast, std::mem::take(&mut block.bytes), tick).map_err(|e| format!("block {i}: {e}"))?;
-                Ok(Arc::new(block))
-            });
-            self.ready.lock().unwrap().0.insert(i, d);
+            let (d, comp) = match comp { Ok(c) => (self.unpack(i, &c, block, tick), c), Err(e) => (Err(e.to_string()), vec![]) };
+            let mut ready = self.ready.lock().unwrap();
+            ready.blocks.insert(i, d);
+            if !self.again[i].is_empty() { ready.packed.insert(i, comp); }
+            // (whoever waits for a later one may already have gone past)
+            if i < ready.far { self.passed(&mut ready) }
             self.cv.notify_all();
         }
+    }
+    /// Block `i`, whose packed bytes are `c`.
+    fn unpack(&self, i: usize, c: &[u8], mut block: Block, tick: Tick) -> Decoded {
+        // byte 7 of an .xz names its checksum, 0 = none
+        let want = (self.check || !self.ix.fast || c.get(7) == Some(&0)).then_some(self.ix.blocks[i].2);
+        let units = &self.ix.units[self.start[i]..self.start[i + 1]];
+        block.bytes = unpack_block(c, units, want, self.ix.fast, std::mem::take(&mut block.bytes), tick).map_err(|e| format!("block {i}: {e}"))?;
+        Ok(Arc::new(block))
+    }
+    /// See which blocks are only kept until they are needed again. If that is too much memory, those needed the
+    /// furthest from now are dropped.
+    fn passed(&self, ready: &mut Ready) {
+        let mut old: Vec<_> = ready.blocks.iter().filter(|(b, _)| **b < ready.far).filter_map(|(&b, d)| Some((0, b, d.as_ref().ok()?.bytes.len() as u64))).collect();
+        let (mut sum, mut count) = (old.iter().map(|o| o.2).sum::<u64>(), old.len());
+        if sum > self.kept {
+            let now = self.at[self.order[ready.n] as usize].0;
+            // (0: not needed any more)
+            for o in &mut old { o.0 = { let a = &self.again[o.1]; a.get(a.partition_point(|i| *i <= ready.n)).map_or(0, |i| *i) } }
+            old.sort_unstable();
+            for &(_, b, len) in old.iter().rev() {
+                if sum <= self.kept { break }
+                if b == now || !ready.packed.contains_key(&b) { continue }
+                ready.blocks.remove(&b);
+                (sum, count) = (sum - len, count - 1);
+            }
+        }
+        self.pool.st.lock().unwrap().passed = count;
+        self.pool.cv.notify_all();
     }
     /// Unit `order[n]`; `n` counts up. Pieces that the caller keeps count as blocks in memory, so one
     /// who keeps all of them waits forever.
@@ -1350,18 +1400,31 @@ impl Flow {
         let u = self.order[n] as usize;
         let (b, from) = self.at[u];
         let mut ready = self.ready.lock().unwrap();
-        let (further, done) = (b > ready.1, self.last[b] == n + 1);
-        ready.1 = ready.1.max(b);
-        let pass = |ready: &(HashMap<usize, Decoded>, usize)| {
-            self.pool.st.lock().unwrap().passed = ready.0.iter().filter(|(b, d)| **b < ready.1 && d.is_ok()).count();
-            self.pool.cv.notify_all();
-        };
-        if further { pass(&ready) }
-        while !ready.0.contains_key(&b) { ready = self.cv.wait(ready).unwrap() }
-        let block = ready.0[&b].clone()?;
-        if done {
-            ready.0.remove(&b);
-            if b < ready.1 { pass(&ready) }
+        ready.n = n;
+        if b > ready.far {
+            ready.far = b;
+            self.passed(&mut ready);
+        }
+        while !ready.blocks.contains_key(&b) {
+            // it was dropped, or isn't there yet
+            let Some(c) = ready.packed.remove(&b) else { ready = self.cv.wait(ready).unwrap(); continue };
+            drop(ready);
+            let block = {
+                let mut st = self.pool.st.lock().unwrap();
+                st.live += 1;
+                Block { bytes: st.spare.pop().unwrap_or_default(), pool: self.pool.clone() }
+            };
+            let d = self.unpack(b, &c, block, &|_| ());
+            ready = self.ready.lock().unwrap();
+            ready.blocks.insert(b, d);
+            ready.packed.insert(b, c);
+            self.passed(&mut ready);
+        }
+        let block = ready.blocks[&b].clone()?;
+        if self.last[b] == n + 1 {
+            ready.blocks.remove(&b);
+            ready.packed.remove(&b);
+            if b < ready.far { self.passed(&mut ready) }
         }
         Ok(Piece { block, from, to: from + self.ix.units[u].len })
     }
@@ -1371,10 +1434,11 @@ impl Flow {
     }
 }
 /// Hand the raw bytes of each unit in `order` to `sink`, in order, decoding blocks in parallel ahead of it.
-/// At most `threads` blocks are in memory (one more if not `fast`), besides those a later repeat of a track needs.
+/// At most `threads` blocks are in memory (one more if not `fast`, fewer if they are huge), besides those a later repeat
+/// of a track needs.
 /// `tick` adds up to `stream_work`. Reads `r` strictly forwards, so it may be a pipe or a socket.
 pub fn stream(ix: &Index, r: &mut (dyn Read + Send), order: &[u32], threads: usize, tick: Tick, mut sink: impl FnMut(&[u8]) -> Res<()>) -> Res<()> {
-    let flow = Flow::new(ix.clone(), order.to_vec(), threads, true);
+    let flow = Flow::new(ix.clone(), order.to_vec(), threads, true, KEPT);
     let src = Mutex::new((r, 0));
     std::thread::scope(|s| {
         for _ in 0..threads { s.spawn(|| flow.work(&src, tick)); }
@@ -1413,7 +1477,7 @@ impl Reader {
     }
     fn start(r: impl Read + Send + 'static, ix: Index, order: Vec<u32>, threads: usize) -> Reader {
         let len = order.iter().map(|&u| ix.units[u as usize].len as u64).sum();
-        let flow = Arc::new(Flow::new(ix, order, threads, false));
+        let flow = Arc::new(Flow::new(ix, order, threads, false, KEPT / 4));
         let src = Arc::new(Mutex::new((r, 0)));
         for _ in 0..threads.max(1) {
             let (flow, src) = (flow.clone(), src.clone());
@@ -1552,5 +1616,119 @@ mod tests {
             unsafe { wide::learn(&mut v_, to * 4194303.0, &a.0, &mut w_, &mut w2_, g) }
             assert!(v == v_ && w == w_ && w2 == w2_, "{i}");
         }
+    }
+
+    /// Fails if `f` takes suspiciously long: threads that wait for each other wait forever.
+    fn soon(round: u64, f: impl FnOnce() + Send + 'static) {
+        let (done, wait) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || { f(); let _ = done.send(()); });
+        assert!(wait.recv_timeout(std::time::Duration::from_secs(60)) != Err(std::sync::mpsc::RecvTimeoutError::Timeout), "round {round} hangs");
+        t.join().unwrap();
+    }
+    fn random(seed: u64) -> impl FnMut(usize) -> usize {
+        let mut r = seed;
+        move |n| { r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (r >> 33) as usize % n }
+    }
+    /// An archive of a few files that have tracks in common, in many blocks, and the files.
+    fn sample(fast: bool, rnd: &mut impl FnMut(usize) -> usize) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let trks: Vec<Vec<u8>> = (0..12).map(|i| {
+            let t: Vec<u8> = (0..500 + rnd(3000)).flat_map(|k| [(k % 7) as u8, 0x90 | i, rnd(128) as u8, rnd(2) as u8 * 90]).collect();
+            [b"MTrk", &(t.len() as u32).to_be_bytes()[..], &t].concat()
+        }).collect();
+        let files: Vec<Vec<u8>> = (0..4).map(|_| {
+            let ts: Vec<_> = (0..rnd(9)).map(|_| &trks[rnd(12)][..]).collect();
+            [&[b"MThd\0\0\0\x06\0\x01\0", &[ts.len() as u8][..], b"\x03\xc0"].concat()[..], &ts.concat()].concat()
+        }).collect();
+        let mut arc = vec![];
+        pack(files.iter().map(|f| ("x".into(), Box::new(&f[..]) as Box<dyn Read>)).collect(), &mut arc, 10_000, 4, fast, &|_| ()).unwrap();
+        (arc, files)
+    }
+
+    /// Blocks are needed in any order, over and over, and more of them than are kept.
+    #[test]
+    fn units_in_any_order() {
+        for round in 0..60 { soon(round, move || {
+            let mut rnd = random(round);
+            let (arc, files) = sample(round % 10 > 0, &mut rnd);
+            let ix = Index::read(&mut &arc[..]).unwrap();
+            let blocks = &arc[arc.len() - ix.blocks.iter().map(|b| b.1).sum::<usize>()..];
+            let (mut all, mut order) = (vec![], (0..ix.units.len() as u32).collect::<Vec<_>>());
+            stream(&ix, &mut &blocks[..], &order, 3, &|_| (), |b| Ok(all.push(b.to_vec()))).unwrap();
+            order = (0..rnd(200)).map(|_| rnd(ix.units.len()) as u32).collect();
+            let mut n = 0;
+            stream(&ix, &mut &blocks[..], &order, 1 + rnd(4), &|_| (), |b| { assert!(b == all[order[n] as usize]); n += 1; Ok(()) }).unwrap();
+            assert_eq!(n, order.len());
+            for (i, f) in files.iter().enumerate() {
+                let mut v = vec![];
+                Reader::new(io::Cursor::new(arc.clone()), i, 1 + rnd(3)).unwrap().read_to_end(&mut v).unwrap();
+                assert!(v == *f);
+            }
+        }) }
+    }
+
+    /// What claims too much is refused before it gets any memory.
+    #[test]
+    fn huge_claims() {
+        let ix = |len: usize, n: usize| Index { fast: true, files: vec![("a".into(), (0..n as u32).collect())], units: vec![Unit { len, cont: false }; n], blocks: vec![(1, 0, 0); n] };
+        let read = |ix: Index| Index::read(&mut &ix.write().unwrap()[..]);
+        assert!(read(ix(MOST << 20, 9)).is_ok());
+        assert!(read(ix((MOST << 20) + 1, 1)).is_err());
+        assert!(read(Index { blocks: vec![(2, 0, 0)], ..ix(MOST << 19, 2) }).is_ok());
+        assert!(read(Index { blocks: vec![(3, 0, 0)], ..ix(MOST << 19, 3) }).is_err());
+        assert!(ix(1, 6 << 20).write().is_err());
+        assert_eq!(Flow::new(ix(MOST << 20, 9), vec![0], 20, true, 0).most, 1);
+        assert_eq!(Flow::new(ix(BLOCK << 20, 9), vec![0], 8, true, 0).most, 8);
+        let zeros = fast::xz(&vec![0; 1 << 20][..], 1 << 20, 0, 0).unwrap();
+        assert!(unxz(&zeros, 1 << 20, 2 << 20).is_ok() && unxz(&zeros, (1 << 20) - 1, 2 << 20).is_err() && unxz(&zeros, 1 << 20, 1 << 20).is_err());
+        // whoever writes an index may have used xz -9, which takes 64 MB
+        let with_9 = |v: &[u8]| { let mut o = vec![]; liblzma::read::XzEncoder::new(v, 9).read_to_end(&mut o).unwrap(); o };
+        assert!(Index::parse(&with_9(&unxz(&ix(1, 1).write().unwrap()[18..], INDEX, !0).unwrap())).is_ok());
+        // names are printed
+        let named = |n: &str| Index { files: vec![(n.into(), vec![0])], ..ix(1, 1) };
+        assert_eq!(read(named("a\x1b[2J\n.mid")).unwrap().files[0].0, "a_[2J_.mid");
+    }
+
+    /// Archives with nonsense inside, whose checksums are right: an error or some bytes, but no panic, and it ends.
+    #[test]
+    fn damaged_but_checksums_fit() {
+        for round in 0..std::env::var("FUZZ").map_or(16, |n| n.parse().unwrap()) { soon(round, move || {
+            let mut rnd = random(round);
+            let fast = round % 8 > 0;
+            let (arc, _) = sample(fast, &mut rnd);
+            let ix = Index::read(&mut &arc[..]).unwrap();
+            let good = arc[arc.len() - ix.blocks.iter().map(|b| b.1).sum::<usize>()..].to_vec();
+            for _ in 0..if fast { 30 } else { 3 } {
+                let (mut bad, mut blocks) = (ix.clone(), good.clone());
+                for _ in 0..rnd(4) {
+                    let (u, b, f) = (rnd(ix.units.len()), rnd(ix.blocks.len()), rnd(ix.files.len()));
+                    match rnd(8) {
+                        0 => bad.units[u].cont ^= true,
+                        1 => bad.units[u].len = [0, 1, 13, 14, 22, 5000, 1 << 24][rnd(7)],
+                        2 => bad.blocks[b].0 = rnd(5),
+                        3 => bad.blocks[b].1 = rnd(9000),
+                        4 => bad.files[f].1 = (0..rnd(30)).map(|_| rnd(ix.units.len()) as u32).collect(),
+                        5 => bad.blocks.swap(b, 0),
+                        6 => bad.units.swap(u, 0),
+                        _ => { let i = rnd(blocks.len()); blocks[i] = rnd(256) as u8 }
+                    }
+                }
+                let mut start = bad.write().unwrap();
+                if rnd(4) == 0 {
+                    let mut v = unxz(&start[18..], INDEX, !0).unwrap();
+                    for _ in 0..1 + rnd(3) { let i = rnd(v.len()); v[i] = rnd(256) as u8 }
+                    let v = fast::xz(&v[..], v.len(), 0, 0).unwrap();
+                    start = [&start[..6], &(v.len() as u32).to_le_bytes(), &hash(&v).to_le_bytes(), &v].concat();
+                }
+                let arc = [start, blocks].concat();
+                let Ok(ix) = Index::read(&mut &arc[..]) else { continue };
+                for i in 0..ix.files.len() {
+                    if ix.files[i].1.iter().map(|&u| ix.units[u as usize].len).sum::<usize>() > 1 << 26 { continue }
+                    ix.tracks(i);
+                    let _ = Reader::new(io::Cursor::new(arc.clone()), i, 1 + rnd(3)).unwrap().read_to_end(&mut vec![]);
+                    let (mut r, _) = Reader::unique(io::Cursor::new(arc.clone()), i, 1 + rnd(3)).unwrap();
+                    while let Ok(Some(p)) = r.unit() { assert!(p.and_behind(16).starts_with(&p)) }
+                }
+            }
+        }) }
     }
 }

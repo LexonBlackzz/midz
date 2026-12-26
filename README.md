@@ -25,7 +25,7 @@ By default midz is made to load fast: on a 13600KF, Funky Stars decodes in 2.5 s
     midz l in.midz               list files, track starts and which tracks are identical
     midz p in.midz [file [trk]]  stream a file, or one track, to stdout
 
-`-m` packs smallest, `-jN` sets threads (with `-m`, about 100 MB of RAM each, plus the block), `-bN` the MiB of raw MIDI per block (default 64).
+`-m` packs smallest, `-jN` sets threads (with `-m`, about 100 MB of RAM each, plus the block), `-bN` the MiB of raw MIDI per block (default 64, at most 512).
 
 As a library, `midz::Reader::new(file, 0, threads)` gives a file's MIDI bytes as a plain `Read`. `Reader::unit` hands out a track at a time (or a part of a huge one) without copying it, to pass to other threads.
 

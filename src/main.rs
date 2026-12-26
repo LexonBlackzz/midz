@@ -1,4 +1,4 @@
-use midz::{pack, stream, stream_work, Index, Res, Tick, BLOCK};
+use midz::{pack, stream, stream_work, Index, Res, Tick, BLOCK, MOST};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, IsTerminal, Read, Seek, Write};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -45,13 +45,20 @@ fn bar(done: u64, total: u64, size: u64, secs: f64, rate: f64) -> String {
     format!("[{}{}] {:>3}%  {:.0} MB/s  {left} left", "#".repeat(full), "-".repeat(30 - full), (part * 100.0) as u32, rate / total as f64 * size as f64 / 1e6)
 }
 
+/// Names come from the archive: they must not leave the folder, or be a device on Windows.
+fn safe(n: &str) -> bool {
+    let stem = n.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let device = matches!(&stem[..], "CON" | "PRN" | "AUX" | "NUL") || stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.ends_with(|c: char| c.is_ascii_digit());
+    !(n.is_empty() || n == "." || n == ".." || n.contains(['/', '\\', ':', '\0']) || device)
+}
+
 fn run() -> Res<()> {
     let mut threads = std::thread::available_parallelism()?.get();
     let mut block = BLOCK << 20;
     let mut fast = true;
     let mut s = vec![];
     for a in std::env::args().skip(1) {
-        if a == "-m" { fast = false } else if let Some(n) = a.strip_prefix("-j") { threads = n.parse::<usize>()?.max(1) } else if let Some(n) = a.strip_prefix("-b") { block = n.parse::<usize>()?.clamp(1, 2048) << 20 } else { s.push(a) }
+        if a == "-m" { fast = false } else if let Some(n) = a.strip_prefix("-j") { threads = n.parse::<usize>()?.max(1) } else if let Some(n) = a.strip_prefix("-b") { block = n.parse::<usize>()?.clamp(1, MOST) << 20 } else { s.push(a) }
     }
     let s: Vec<&str> = s.iter().map(|x| x.as_str()).collect();
     let open = |f: &str| -> Res<Box<dyn Read + Send>> {
@@ -85,20 +92,27 @@ fn run() -> Res<()> {
             let dir = (s[0] == "x").then(|| std::path::PathBuf::from(s.get(2).unwrap_or(&".")));
             if let Some(d) = &dir { std::fs::create_dir_all(d)? }
             let order: Vec<u32> = ix.files.iter().flat_map(|f| f.1.iter().copied()).collect();
-            let mut outs = vec![]; // (writer, units still to come)
-            for (n, us) in &ix.files {
-                // names come from the archive: never let them leave `dir`
-                if n.is_empty() || n == "." || n == ".." || n.contains(['/', '\\', ':', '\0']) { return Err(format!("unsafe name {n:?}").into()) }
-                let w: Box<dyn Write> = match &dir { Some(d) => Box::new(create(&d.join(n))?), None => Box::new(io::sink()) };
-                outs.push((w, us.len()));
-            }
-            let mut f = 0;
+            if let Some(n) = ix.files.iter().map(|f| &f.0).find(|n| !safe(n)) { return Err(format!("unsafe name {n:?}").into()) }
+            // One file is open at a time: its writer, and how many units are still to come.
+            let mut files = ix.files.iter();
+            let mut next = || -> Res<Option<(Box<dyn Write>, usize)>> {
+                let Some((n, us)) = files.next() else { return Ok(None) };
+                Ok(Some((match &dir { Some(d) => Box::new(create(&d.join(n))?), None => Box::new(io::sink()) }, us.len())))
+            };
+            let mut now = next()?;
             with_bar(stream_work(&ix, &order), size(&ix, &order), |tick| stream(&ix, &mut *r, &order, threads, tick, |b| {
-                while outs[f].1 == 0 { f += 1 }
-                outs[f].1 -= 1;
-                Ok(outs[f].0.write_all(b)?)
+                while let Some((w, 0)) = &mut now {
+                    w.flush()?;
+                    now = next()?;
+                }
+                let (w, left) = now.as_mut().ok_or("no file")?;
+                *left -= 1;
+                Ok(w.write_all(b)?)
             }))?;
-            for (w, _) in &mut outs { w.flush()? }
+            while let Some((w, _)) = &mut now {
+                w.flush()?;
+                now = next()?;
+            }
             ix.files.iter().for_each(|f| eprintln!("{}: OK", f.0));
         }
         ["l", arc] => {

@@ -34,6 +34,16 @@ So from the index alone, without unpacking anything, you know:
 - **which tracks are identical**: they are the same list of units. Load one and reuse it. In one 60,300-track merge, 58,910 are repeats: 139 of 142 GB.
 - **what can be done at the same time**: every block, as none needs another.
 
+## Limits
+
+A few bytes can claim to be anything, so readers should refuse what is beyond these, and writers must stay within them:
+
+- The index is at most 16 MB unpacked, and unpacking it takes at most 80 MB of memory (`xz -9` is fine).
+- A block is at most 512 MB of MIDI. The units in it add up to that, before anything is unpacked.
+- A fast block's .xz holds at most twice as many bytes as the block has, and 1024. Its dictionary is no bigger than one and a half times that.
+
+How big a file is in all says nothing: 142 GB of MIDI can honestly be 1 MB. Don't keep more in memory than you need, and check names before you create files: they can be `..` or have a `/` in them.
+
 ## Fast blocks
 
 A block is an .xz stream (LZMA2, one xz block). Any .xz or LZMA2 decoder will do, including your own. Unpacked:

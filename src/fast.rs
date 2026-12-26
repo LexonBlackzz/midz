@@ -99,6 +99,14 @@ pub fn get(b: &mut &[u8]) -> Res<usize> {
     }
     Err("corrupt archive".into())
 }
+/// What is in an .xz stream, unless that is more than `most` bytes, or takes more than `memory` to unpack.
+pub fn unxz(b: &[u8], most: u64, memory: u64) -> Res<Vec<u8>> {
+    let mut all = vec![];
+    let xz = Stream::new_stream_decoder(memory, 0)?;
+    liblzma::bufread::XzDecoder::new_stream(b, xz).take(most + 1).read_to_end(&mut all)?;
+    if all.len() as u64 > most { return Err("too much in an .xz stream".into()) }
+    Ok(all)
+}
 /// `r`, about `len` bytes, as an .xz stream. `pos` = 1 if every other byte is alike.
 pub fn xz(r: impl Read, len: usize, preset: u32, pos: u32) -> Res<Vec<u8>> {
     let mut o = LzmaOptions::new_preset(preset)?;
@@ -267,9 +275,9 @@ const BAD: &str = "corrupt block";
 
 /// `out`: a used buffer, to be filled again.
 pub fn unpack(comp: &[u8], len: usize, mut out: Vec<u8>) -> Res<Vec<u8>> {
-    let mut all = vec![];
-    // no honest block is bigger than this inside
-    liblzma::bufread::XzDecoder::new(comp).take(len as u64 * 4 + 1024).read_to_end(&mut all)?;
+    // (every byte of the parts makes one, but for those of `RAW` ones and matches: they make more than half as many)
+    let most = len as u64 * 2 + 1024;
+    let all = unxz(comp, most, most * 3 / 2 + (1 << 20))?;
     let (&how, mut b) = all.split_first().ok_or(BAD)?;
     if !matches!(how, DIFF | PLAIN | PAIRS) { return Err(BAD.into()) }
     let mut sizes = [0; PARTS];

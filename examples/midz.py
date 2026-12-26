@@ -30,7 +30,8 @@ RUNS, LENS, DISTS, DELTAS, KINDS, KEYS, VELS, OFFS, CTLS, REST = range(10)
 
 def unpack(packed, size):
     """A fast block's bytes."""
-    b, p, sizes, parts = lzma.decompress(packed), 1, [], []
+    # (no more than an honest block has: a few bytes can claim to be anything)
+    b, p, sizes, parts = lzma.LZMADecompressor().decompress(packed, 2 * size + 1024), 1, [], []
     how, at = b[0], [0] * 10  # how keys are written, and how far each part is used up
     for _ in range(10):
         n, p = varint(b, p)
