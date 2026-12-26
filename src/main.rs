@@ -9,7 +9,7 @@ midz x in.midz [dir]         extract
 midz t in.midz               test
 midz l in.midz               list files, track starts and which tracks are identical
 midz p in.midz [file [trk]]  stream a file (or one track, numbered as in `l`) to stdout
-in.midz can be - for stdin. Options: -m max: smallest, but slow both ways; -jN threads (with -m, about 350 MB of RAM each), -bN MiB per block (default 64)";
+in.midz can be - for stdin. Options: -m max: smallest, but slower both ways; -jN threads (with -m, about 100 MB of RAM each), -bN MiB per block (default 64)";
 
 /// Run `f` with a progress bar on stderr, if that is a terminal. `total` 0 = not known.
 /// `f`'s ticks add up to `total`; `size` is what that is in MIDI bytes, for the speed.
@@ -55,7 +55,7 @@ fn run() -> Res<()> {
     }
     let s: Vec<&str> = s.iter().map(|x| x.as_str()).collect();
     let open = |f: &str| -> Res<Box<dyn Read + Send>> {
-        Ok(if f == "-" { Box::new(io::stdin()) } else { Box::new(BufReader::with_capacity(1 << 20, File::open(f).map_err(|e| format!("{f}: {e}"))?)) })
+        Ok(if f == "-" { Box::new(BufReader::with_capacity(1 << 20, io::stdin())) } else { Box::new(BufReader::with_capacity(1 << 20, File::open(f).map_err(|e| format!("{f}: {e}"))?)) })
     };
     let size = |ix: &Index, order: &[u32]| order.iter().map(|&u| ix.units[u as usize].len as u64).sum::<u64>();
     let create = |p: &std::path::Path| -> Res<BufWriter<File>> {

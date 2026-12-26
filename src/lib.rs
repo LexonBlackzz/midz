@@ -1,13 +1,14 @@
 //! midz: compressed archive format for (black) MIDIs. Multithreaded, seekable and streamable.
 //!
-//!   "MIDZ", '3' (fast) or '4' (small), u32 index size, u64 index hash, index, blocks...
+//!   "MIDZ", '3' (fast) or '5' (max), u32 index size, u64 index hash, index, blocks...
 //!   FORMAT.md has the details, for whoever wants to write their own reader.
-//!   ('2' and '1' were the same with another index. They are still read.)
+//!   ('1', '2' and '4' are from early versions. They are still read.)
 //!
 //! The index lists every file's tracks, their sizes, and which block they sit in; track starts are the
 //! running sums. Identical tracks are stored once. Blocks decode independently of each other.
-//! Fast blocks are described in fast.rs. A small one is [run of the predicted match, any length] + context-mixed literals. The MIDI parser only
-//! supplies *predictions*, so any input round-trips, valid MIDI or not.
+//! Fast blocks are described in fast.rs. Max ones are, for each event, [does it go on like the match it is in?], and if not, for
+//! each byte, [is it the one most contexts expect?], and if not, its bits, all context-mixed. Deep inside a match its length is
+//! coded instead. The MIDI parser only supplies *predictions*, so any input round-trips, valid MIDI or not.
 use std::collections::{BTreeMap, HashMap};
 use std::hash::Hasher;
 use std::io::{self, Read, Write};
@@ -15,102 +16,102 @@ use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 
 mod fast;
+mod old;
 use fast::{get, put};
 
 /// Called from any thread with a number of raw bytes just dealt with.
 pub type Tick<'a> = &'a (dyn Fn(u64) + Sync);
 pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
-pub const MAGIC: &[u8; 4] = b"MIDZ"; // then '3' = fast (LZMA2), '4' = small (context mixing)
+pub const MAGIC: &[u8; 4] = b"MIDZ"; // then '3' = fast (LZMA2), '5' = max (context mixing)
 pub const BLOCK: usize = 64; // default MiB of raw MIDI per block; bigger = smaller archive, less parallel
 const MINRUN: u32 = 12; // matched bytes needed before we bother coding a run
 const LONG: usize = 24; // bytes hashed by the long / short match finders
 const SHORT: usize = 8;
-const NCTX: usize = 16;
-const NSET: usize = 5; // contexts made from the candidate sets
-const NT: usize = NCTX + NSET;
-const NIN: usize = NT * 2 + 4;
-const SLOTBITS: u32 = 22;
+const NCTX: usize = 12;
+const NSET: usize = 3; // contexts made from the likely values
+const VOTERS: usize = NCTX + 2; // the contexts and both matches
+const NIN: usize = 32; // inputs of the mixer: two for each of 16 counters
+const SLOTBITS: u32 = 20; // counters per context: these for bits,
+const GUESSBITS: u32 = 20; // and these for bytes
+const RUN: u32 = 1500; // a match this long goes on for a coded number of bytes,
+const TAIL: usize = 8192; // of which the model sees only the last so many
 
 // ---------- arithmetic coder; one `bit()` both encodes and decodes ----------
 struct Ac<'a> {
     lo: u32,
     hi: u32,
     x: u32,
-    out: Option<Box<dyn Write + 'a>>, // Some = encoding
-    inp: Option<Box<dyn Read + 'a>>,
-    over: u32,
-    err: Option<io::Error>,
+    out: Option<Vec<u8>>, // Some = encoding
+    inp: &'a [u8],
+    over: u32, // bytes asked for behind the end
 }
 impl<'a> Ac<'a> {
-    fn enc(w: impl Write + 'a) -> Self {
-        Ac { lo: 0, hi: !0, x: 0, out: Some(Box::new(w)), inp: None, over: 0, err: None }
+    fn enc() -> Self {
+        Ac { lo: 0, hi: !0, x: 0, out: Some(vec![]), inp: &[], over: 0 }
     }
-    fn dec(r: impl Read + 'a) -> Self {
-        let mut a = Ac { lo: 0, hi: !0, x: 0, out: None, inp: Some(Box::new(r)), over: 0, err: None };
+    fn dec(inp: &'a [u8]) -> Self {
+        let mut a = Ac { lo: 0, hi: !0, x: 0, out: None, inp, over: 0 };
         for _ in 0..4 {
             a.x = a.x << 8 | a.next();
         }
         a
     }
     fn next(&mut self) -> u32 {
-        let mut b = [0u8];
-        if self.inp.as_mut().unwrap().read_exact(&mut b).is_err() {
-            self.over += 1;
-        }
-        b[0] as u32
+        let Some((b, rest)) = self.inp.split_first() else { self.over += 1; return 0 };
+        self.inp = rest;
+        *b as u32
     }
     /// p = P(bit==1) in 1..65535 / 65536
-    #[inline]
+    #[inline(always)]
     fn bit(&mut self, b: u32, p: u32) -> u32 {
         let mid = self.lo + ((self.hi - self.lo) as u64 * p as u64 >> 16) as u32;
         let b = if self.out.is_some() { b } else { (self.x <= mid) as u32 };
         if b != 0 { self.hi = mid } else { self.lo = mid + 1 }
+        if (self.lo ^ self.hi) >> 24 == 0 { self.shift() }
+        b
+    }
+    #[inline(never)]
+    fn shift(&mut self) {
         while (self.lo ^ self.hi) >> 24 == 0 {
-            if let Some(w) = self.out.as_mut() {
-                if let Err(e) = w.write_all(&[(self.hi >> 24) as u8]) {
-                    self.err.get_or_insert(e);
-                }
-            } else {
-                self.x = self.x << 8 | self.next();
-            }
+            if let Some(w) = self.out.as_mut() { w.push((self.hi >> 24) as u8) } else { self.x = self.x << 8 | self.next() }
             self.lo <<= 8;
             self.hi = self.hi << 8 | 255;
         }
-        b
     }
     fn flat(&mut self, n: u32) -> u64 {
         (0..n).fold(0, |r, _| r << 1 | self.bit(0, 32768) as u64)
     }
-    fn finish(mut self) -> Res<()> {
-        let mut w = self.out.take().unwrap();
-        w.write_all(&self.lo.wrapping_add(1).max(self.lo).to_be_bytes())?;
-        w.flush()?;
-        self.err.map_or(Ok(()), |e| Err(e.into()))
+    fn finish(self) -> Vec<u8> {
+        let mut w = self.out.unwrap();
+        w.extend(self.lo.wrapping_add(1).max(self.lo).to_be_bytes());
+        w
     }
 }
-/// Adaptive-bit number coder (Elias-gamma shaped). Only the old index uses it.
+/// Adaptive-bit number coder (Elias-gamma shaped).
 struct Num(Vec<u16>);
 impl Num {
     fn new() -> Self {
         Num(vec![32768; 64 * 4 + 64 * 64])
     }
-    fn b(&mut self, ac: &mut Ac, i: usize) -> u32 {
+    fn b(&mut self, ac: &mut Ac, b: u64, i: usize) -> u32 {
         let p = &mut self.0[i];
-        let b = ac.bit(0, (*p as u32).clamp(32, 65503));
+        let b = ac.bit(b as u32 & 1, (*p as u32).clamp(32, 65503));
         if b != 0 { *p += (65535 - *p) >> 4 } else { *p -= *p >> 4 }
         b
     }
-    fn read(&mut self, ac: &mut Ac) -> u32 {
+    fn read(&mut self, ac: &mut Ac) -> u32 { self.code(ac, 0) }
+    fn code(&mut self, ac: &mut Ac, v: u32) -> u32 {
+        let v = v as u64 + 1;
         let mut n = 1usize;
-        for _ in 0..6 {
-            n = n << 1 | self.b(ac, n) as usize;
+        for i in (0..6).rev() {
+            n = n << 1 | self.b(ac, v.ilog2() as u64 >> i, n) as usize;
         }
-        let nb = n & 63;
+        let nb = (n & 63).min(32); // (more only if damaged)
         let mut r = 1u64;
         for i in (0..nb).rev() {
             // top 3 mantissa bits get full context, the rest only their position
             let c = if nb - i <= 3 { r as usize } else { 8 + i };
-            r = r << 1 | self.b(ac, 256 + nb * 64 + c) as u64;
+            r = r << 1 | self.b(ac, v >> i, 256 + nb * 64 + c) as u64;
         }
         (r - 1) as u32
     }
@@ -147,11 +148,8 @@ struct Midi {
     run: [u32; 2], // events of same type in a row; previous such count
     keyvel: Vec<u8>,
     lastdur: Vec<u32>,  // per channel/key
-    freed: Vec<u32>,    // when it was last released
-    due: Vec<u8>,       // sounding, and as old now as this key's previous note got
-    due_at: u32,        // tick `due` was computed for
-    chn: [[u16; 3]; 16], // per channel: sounding, released this tick, due
-    sets: [[u16; 512]; 3], // candidate sets as binary trees of counts
+    live: [u128; 16],   // per channel, the keys that sound
+    free: [u128; 16],   // and those released at this tick
     ctl: Vec<u8>,
     a: Note, b: Note, c: Note,
 }
@@ -159,7 +157,7 @@ impl Midi {
     fn new() -> Self {
         let mut m = Midi { f: F::Hdr, hdr: 0, hn: 0, left: 0, dlen: 0, delta: 0, st: 0, d1: 0, ev: [0; 8], dl: [0; 4],
             nzd: [0; 2], cur: 0, now: 0, notes: vec![Note { dead: true, ..Default::default() }; NR], seq: 1, head: vec![0; 2048],
-            tail: vec![0; 2048], oldest: 1, lastoff: 0, dur: 0, dir: 0, run: [0; 2], keyvel: vec![0; 4096], lastdur: vec![0; 2048], freed: vec![!0; 2048], due: vec![0; 2048], due_at: !0, chn: [[0; 3]; 16], sets: [[0; 512]; 3], ctl: vec![0; 32768],
+            tail: vec![0; 2048], oldest: 1, lastoff: 0, dur: 0, dir: 0, run: [0; 2], keyvel: vec![0; 4096], lastdur: vec![0; 2048], live: [0; 16], free: [0; 16], ctl: vec![0; 32768],
             a: Note::default(), b: Note::default(), c: Note::default() };
         m.reset();
         m
@@ -167,9 +165,8 @@ impl Midi {
     fn reset(&mut self) {
         self.now = 0;
         self.head.fill(0);
-        self.freed.fill(!0);
-        self.chn = [[0; 3]; 16];
-        self.due_at = !0;
+        self.live = [0; 16];
+        self.free = [0; 16];
         self.oldest = self.seq;
         self.lastoff = self.seq;
         self.cur = 0;
@@ -209,9 +206,8 @@ impl Midi {
             }
             self.tail[k] = s;
             self.seq += 1;
-            let c = &mut self.chn[k >> 7];
-            c[0] = c[0].saturating_add(1);
-            if self.freed[k] == self.now { self.freed[k] = !0; c[1] = c[1].saturating_sub(1) }
+            self.live[k >> 7] |= 1 << (k & 127);
+            self.free[k >> 7] &= !(1 << (k & 127));
         } else if t == 8 || t == 9 {
             let s = self.head[k];
             if s != 0 && self.alive(s) {
@@ -223,15 +219,11 @@ impl Midi {
                 self.lastoff = s;
                 self.dur = self.now.wrapping_sub(n.tick);
                 self.lastdur[k] = self.dur;
-                let c = &mut self.chn[k >> 7];
-                c[0] = c[0].saturating_sub(1);
-                if self.freed[k] != self.now { self.freed[k] = self.now; c[1] = c[1].saturating_add(1) }
-                if self.due_at == self.now && self.due[k] != 0 {
-                    self.due[k] = 0;
-                    c[2] = c[2].saturating_sub(1);
-                }
+                self.free[k >> 7] |= 1 << (k & 127);
+                if n.next == 0 { self.live[k >> 7] &= !(1 << (k & 127)) }
             } else {
                 self.head[k] = 0;
+                self.live[k >> 7] &= !(1 << (k & 127));
             }
         }
         if t == 8 || t == 9 {
@@ -280,7 +272,7 @@ impl Midi {
                 self.delta = self.delta << 7 | b as u32 & 127;
                 if b < 128 {
                     self.now = self.now.wrapping_add(self.delta);
-                    if self.delta != 0 { self.chn.iter_mut().for_each(|c| c[1] = 0) }
+                    if self.delta != 0 { self.free = [0; 16] }
                     self.f = F::Status;
                 }
             }
@@ -314,59 +306,39 @@ impl Midi {
             self.f = F::Hdr;
         }
     }
-    fn find_due(&mut self) {
-        if self.due_at == self.now { return }
-        self.due_at = self.now;
-        for ch in 0..16 {
-            let mut n = 0;
-            for k in ch * 128..ch * 128 + 128 {
-                let s = self.head[k];
-                let d = s != 0 && self.alive(s) && self.now.wrapping_sub(self.notes[s as usize % NR].tick) == self.lastdur[k];
-                self.due[k] = d as u8;
-                n += d as u16;
-            }
-            self.chn[ch][2] = n;
-        }
+    /// Does this key's note sound, and is it as old now as the one before it got?
+    fn due(&self, k: usize) -> (bool, bool) {
+        let s = self.head[k];
+        let live = s != 0 && self.alive(s);
+        (live, live && self.now.wrapping_sub(self.notes[s as usize % NR].tick) == self.lastdur[k])
     }
-    /// Which values could this byte plausibly take? Only for status and key bytes of notes.
-    fn candidates(&mut self) -> bool {
-        let t = self.st >> 4;
+    /// Which values could this byte plausibly take? Three sets, for the status (less 0x80) and key bytes of notes.
+    #[inline(always)]
+    fn likely(&self) -> ([u128; 3], usize) {
+        let (t, ch) = (self.st >> 4, self.st as usize & 15);
         if self.f == F::Status {
-            self.find_due();
-            for s in &mut self.sets { s.fill(0) }
-            for (c, n) in self.chn.iter().enumerate() {
-                self.sets[0][256 + 0x80 + c] = n[0].min(100);
-                self.sets[1][256 + 0x90 + c] = n[1].min(100);
-                self.sets[2][256 + 0x80 + c] = n[2].min(100);
-            }
-        } else if self.f == F::D1 && (t == 8 || t == 9) {
-            self.find_due();
-            let base = (self.st as usize & 15) << 7;
-            let lt = self.notes[self.lastoff as usize % NR].tick;
-            let lon = self.notes[(self.seq - 1) as usize % NR].tick;
-            for k in 0..128 {
-                let s = self.head[base + k];
-                let live = s != 0 && self.alive(s);
-                let tick = self.notes[s as usize % NR].tick;
-                let v = if t == 8 {
-                    [live, live && tick == lt, self.due[base + k] != 0]
-                } else {
-                    [self.freed[base + k] == self.now, live && tick == lon, live]
-                };
-                for i in 0..3 { self.sets[i][256 + k] = v[i] as u16; self.sets[i][384 + k] = 0 }
-            }
-        } else {
-            return false;
+            let on = |m: &[u128; 16]| (0..16).fold(0u128, |r, c| r | ((m[c] != 0) as u128) << c);
+            let (l, f) = (on(&self.live), on(&self.free));
+            return ([l | f << 16, l, f << 16], 1);
         }
-        for s in &mut self.sets {
-            for i in (1..256).rev() { s[i] = s[2 * i] + s[2 * i + 1] }
+        if self.f != F::D1 || t != 8 && t != 9 { return ([0; 3], 0) }
+        let (mut m, mut same, mut due) = (self.live[ch], 0, 0);
+        let tick = self.notes[if t == 8 { self.lastoff } else { self.seq - 1 } as usize % NR].tick;
+        while m != 0 {
+            let k = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let s = self.notes[self.head[ch << 7 | k] as usize % NR].tick;
+            same |= ((s == tick) as u128) << k;
+            due |= ((self.now.wrapping_sub(s) == self.lastdur[ch << 7 | k]) as u128) << k;
         }
-        true
+        if t == 8 { ([self.live[ch], same, due], 2) } else { ([self.free[ch], same, self.live[ch]], 3) }
     }
     fn after_d1(&mut self, b: u8) {
         if matches!(self.st >> 4, 0xc | 0xd) { self.end_event(b) } else { self.f = F::D2 }
     }
-    fn contexts(&mut self, c: &mut [u32; NCTX]) {
+    #[inline(always)]
+    fn contexts(&mut self) -> [u32; NCTX] {
+        let mut c = [0; 16];
         if self.f == F::Delta || self.f == F::D1 {
             self.guess();
         }
@@ -438,6 +410,8 @@ impl Midi {
         for (i, x) in c.iter_mut().enumerate() {
             *x = h(&[*x, i as u32, self.f as u32]);
         }
+        // (what the others say about as well is left out)
+        [c[0], c[1], c[2], c[4], c[5], c[8], c[9], c[10], c[11], 0, 0, 0]
     }
 }
 #[inline]
@@ -453,30 +427,115 @@ fn h(v: &[u32]) -> u32 {
 // ---------- logistic mixing ----------
 // Only + - * / on floats (no libm), so archives decode identically on every machine.
 fn squash(x: f32) -> f32 {
-    // e^-x = (e^(-x/256))^256
-    let y = -x.clamp(-11.5, 11.5) / 256.0;
-    let mut e = 1.0 + y * (1.0 + y * (0.5 + y * (1.0 / 6.0)));
-    for _ in 0..8 {
+    // e^-x = (e^(-x/16))^16
+    let y = x.clamp(-11.5, 11.5) * (-1.0 / 16.0);
+    let mut e = 1.0 + y * (1.0 + y * (0.5 + y * (1.0 / 6.0 + y * (1.0 / 24.0))));
+    for _ in 0..4 {
         e *= e;
     }
     1.0 / (1.0 + e)
 }
-#[inline]
-fn dot(w: &[f32; NIN], x: &[f32; NIN]) -> f32 {
-    let mut a = [0f32; 8];
-    for i in (0..NIN / 8 * 8).step_by(8) {
-        for j in 0..8 { a[j] += w[i + j] * x[i + j] }
+/// Inputs, and the weights they get: of two sets, whose answers are averaged.
+type Row = [f32; NIN];
+#[derive(Clone)]
+#[repr(align(32))]
+struct Weights(Row);
+/// The step for each bit. `v` = what the contexts say (16 for the CPU's sake, the last is empty), and `exp` = the expected bit, -1 or 1, 0 = none.
+/// Gives the inputs, the chance of a 1, and what each set of weights thinks.
+#[inline(always)]
+fn guess_plain(v: &[u32; 16], exp: f32, stretch: &[f32; 4096], w: &Row, w2: &Row) -> (Row, [f32; 3]) {
+    let mut x = [0f32; NIN];
+    for j in 0..16 {
+        let p = v[j] >> 20;
+        x[j] = stretch[p as usize];
+        x[16 + j] = (p as f32 - 2048.0) * (1.0 / 1024.0) + if v[j] & 1023 > 3 { x[j] } else { 0.0 };
     }
-    let mut t = a.iter().sum::<f32>();
-    for i in NIN / 8 * 8..NIN { t += w[i] * x[i] }
-    t
+    (x[15], x[31]) = (exp, 0.3);
+    let dot = |w: &Row| {
+        let s: [f32; 8] = std::array::from_fn(|i| (w[i] * x[i] + w[i + 8] * x[i + 8]) + (w[i + 16] * x[i + 16] + w[i + 24] * x[i + 24]));
+        ((s[0] + s[4]) + (s[2] + s[6])) + ((s[1] + s[5]) + (s[3] + s[7]))
+    };
+    let (a, b) = (dot(w), dot(w2));
+    (x, [squash((a + b) * 0.5), squash(a), squash(b)])
+}
+/// `to` = the bit as a probability, `g` = how far each set of weights moves.
+#[inline(always)]
+fn learn_plain(v: &mut [u32; 16], to: f32, x: &Row, w: &mut Row, w2: &mut Row, g: [f32; 2]) {
+    for i in 0..NIN {
+        w[i] += g[0] * x[i];
+        w2[i] += g[1] * x[i];
+    }
+    for j in 0..16 {
+        let (p, n) = ((v[j] >> 10) as f32, v[j] & 1023);
+        v[j] = ((p + (to - p) / (n as f32 + 1.6)) as u32) << 10 | (n + 1).min(LIMIT.0[j]);
+    }
+}
+/// The same for CPUs with AVX2: every step rounds as above.
+#[cfg(target_arch = "x86_64")]
+mod wide {
+    use super::*;
+    use std::arch::x86_64::*;
+    /// SAFETY of both: the CPU must have AVX2.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn guess(v: &[u32; 16], exp: f32, stretch: &[f32; 4096], w: &Row, w2: &Row) -> (Row, [f32; 3]) {
+        let mut x = [_mm256_setzero_ps(); 4];
+        for j in 0..2 {
+            let v = _mm256_loadu_si256(v.as_ptr().add(j * 8) as _);
+            let p = _mm256_srli_epi32::<20>(v);
+            let st = _mm256_i32gather_ps::<4>(stretch.as_ptr(), p);
+            let sure = _mm256_cmpgt_epi32(_mm256_and_si256(v, _mm256_set1_epi32(1023)), _mm256_set1_epi32(3));
+            let lin = _mm256_mul_ps(_mm256_sub_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(2048.0)), _mm256_set1_ps(1.0 / 1024.0));
+            x[j] = st;
+            x[j + 2] = _mm256_add_ps(lin, _mm256_and_ps(st, _mm256_castsi256_ps(sure)));
+        }
+        x[1] = _mm256_blend_ps::<0x80>(x[1], _mm256_set1_ps(exp));
+        x[3] = _mm256_blend_ps::<0x80>(x[3], _mm256_set1_ps(0.3));
+        let dot = |w: &Row| {
+            let t = |i: usize| _mm256_mul_ps(_mm256_loadu_ps(w.as_ptr().add(i * 8)), x[i]);
+            let s = _mm256_add_ps(_mm256_add_ps(t(0), t(1)), _mm256_add_ps(t(2), t(3)));
+            let s = _mm_add_ps(_mm256_castps256_ps128(s), _mm256_extractf128_ps::<1>(s));
+            _mm_add_ps(s, _mm_movehl_ps(s, s))
+        };
+        let s = _mm_unpacklo_ps(dot(w), dot(w2)); // both sets' first halves, then their second
+        let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+        let avg = _mm_mul_ps(_mm_add_ps(s, _mm_shuffle_ps::<1>(s, s)), _mm_set1_ps(0.5));
+        let a = _mm_movelh_ps(_mm_unpacklo_ps(avg, s), _mm_shuffle_ps::<1>(s, s)); // mean, first, second, .
+        // squash
+        let one = _mm_set1_ps(1.0);
+        let y = _mm_mul_ps(_mm_min_ps(_mm_max_ps(a, _mm_set1_ps(-11.5)), _mm_set1_ps(11.5)), _mm_set1_ps(-1.0 / 16.0));
+        let mut e = _mm_set1_ps(1.0 / 24.0);
+        for k in [1.0 / 6.0, 0.5, 1.0, 1.0] { e = _mm_add_ps(_mm_set1_ps(k), _mm_mul_ps(y, e)) }
+        for _ in 0..4 { e = _mm_mul_ps(e, e) }
+        let p: [f32; 4] = std::mem::transmute(_mm_div_ps(one, _mm_add_ps(one, e)));
+        (std::mem::transmute(x), [p[0], p[1], p[2]])
+    }
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn learn(v: &mut [u32; 16], to: f32, x: &Row, w: &mut Row, w2: &mut Row, g: [f32; 2]) {
+        for i in 0..4 {
+            let x = _mm256_loadu_ps(x.as_ptr().add(i * 8));
+            for (w, g) in [(w.as_mut_ptr(), g[0]), (w2.as_mut_ptr(), g[1])] {
+                let w = w.add(i * 8);
+                _mm256_storeu_ps(w, _mm256_add_ps(_mm256_loadu_ps(w), _mm256_mul_ps(_mm256_set1_ps(g), x)));
+            }
+        }
+        for j in 0..2 {
+            let at = v.as_mut_ptr().add(j * 8) as *mut __m256i;
+            let v = _mm256_loadu_si256(at);
+            let (p, n) = (_mm256_cvtepi32_ps(_mm256_srli_epi32::<10>(v)), _mm256_and_si256(v, _mm256_set1_epi32(1023)));
+            let p = _mm256_add_ps(p, _mm256_div_ps(_mm256_sub_ps(_mm256_set1_ps(to), p), _mm256_add_ps(_mm256_cvtepi32_ps(n), _mm256_set1_ps(1.6))));
+            let n = _mm256_min_epi32(_mm256_add_epi32(n, _mm256_set1_epi32(1)), _mm256_loadu_si256(LIMIT.0.as_ptr().add(j * 8) as _));
+            _mm256_storeu_si256(at, _mm256_or_si256(_mm256_slli_epi32::<10>(_mm256_cvttps_epi32(p)), n));
+        }
+    }
 }
 /// One yes/no question ("does the match go on?") answered from a few small contexts.
-struct Flag { p: Vec<u16>, w: Vec<[f32; FN]>, fast: [u16; 32] }
+struct Flag { p: Vec<u16>, w: Vec<[f32; FN]> }
 const FN: usize = 8;
 impl Flag {
     fn new() -> Self {
-        Flag { p: vec![60000; FN << 16], w: vec![[0.3; FN]; 64], fast: [65000; 32] }
+        Flag { p: vec![60000; FN << 16], w: vec![[0.3; FN]; 64] }
     }
     fn code(&mut self, ac: &mut Ac, b: bool, ctx: &[u32; FN], sel: usize, stretch: &[f32]) -> bool {
         let at: [usize; FN] = std::array::from_fn(|i| i << 16 | (ctx[i] >> 16) as usize);
@@ -492,26 +551,22 @@ impl Flag {
         }
         b != 0
     }
-    /// Deep inside a long match nothing is worth looking at but its length.
-    fn quick(&mut self, ac: &mut Ac, b: bool, len: u32) -> bool {
-        let p = &mut self.fast[len.ilog2() as usize];
-        let b = ac.bit(b as u32, (*p as u32).clamp(32, 65535));
-        if b != 0 { *p += (65535 - *p + 63) >> 6 } else { *p -= *p >> 6 }
-        b != 0
-    }
 }
+#[derive(Clone)]
+#[repr(align(64))]
+struct Line([u32; 16]);
 struct Mixer {
-    stretch: Vec<f32>,
-    tab: Vec<Vec<u32>>, // per context: 22-bit probability << 10 | count
-    w: Vec<[f32; NIN]>,
-    w2: Vec<[f32; NIN]>,
-    rate: [u32; 256],
+    stretch: Box<[f32; 4096]>,
+    tab: Vec<Line>, // 22-bit probabilities << 10 | count
+    w: Vec<Weights>,
+    w2: Vec<Weights>,
+    seen: Vec<u32>, // the same for the sets
     bits: f32, // coded so far
 }
 impl Mixer {
     fn new() -> Self {
         // invert squash numerically
-        let mut stretch = vec![0f32; 4096];
+        let mut stretch = Box::new([0f32; 4096]);
         let mut x = -9.0f32;
         for (i, s) in stretch.iter_mut().enumerate() {
             while x < 9.0 && squash(x) < (i as f32 + 0.5) / 4096.0 {
@@ -519,71 +574,166 @@ impl Mixer {
             }
             *s = x;
         }
-        let mut rate = [0; 256];
-        for (i, r) in rate.iter_mut().enumerate() {
-            *r = (65536.0 / (i as f32 + 1.6)) as u32;
-        }
-        Mixer { stretch, tab: (0..NT).map(|_| vec![1 << 31; 1 << SLOTBITS]).collect(), w: vec![[0.15; NIN]; 8 * 256 * 16], w2: vec![[0.15; NIN]; 8 * 256], bits: 0.0, rate }
+        Mixer { stretch, tab: vec![Line([1 << 31; 16]); NCTX << SLOTBITS >> 4], w: vec![Weights([0.15; NIN]); 8 * 256 * 16], w2: vec![Weights([0.15; NIN]); 1024 + 8 * 256 * 8], seen: vec![1 << 31; NSET << 16], bits: 0.0 }
     }
-    fn byte(&mut self, ac: &mut Ac, b: u8, ctx: &[u32; NCTX], f: usize, conf: usize, exp: Option<u8>, sets: Option<&[[u16; 512]; 3]>, sel: usize) -> u8 {
+    #[inline(always)]
+    fn byte<const WIDE: bool>(&mut self, ac: &mut Ac, b: u8, ctx: &[u32; NCTX], sel: usize, sel2: usize, exp: Option<u8>, mut sets: [u128; 3], kind: usize) -> u8 {
         let mut c0 = 1u32;
-        for i in (0..8).rev() {
-            let mut inp = [0f32; NIN];
-            let mut slot = [0usize; NT];
-            let mut sc = [0u32; NSET];
-            let mut m2 = 0;
-            if let Some(t) = sets {
-                let n = |i: usize, b: usize| t[i][c0 as usize * 2 + b] as u32;
-                let q = |i: usize| n(i, 0).min(7) * 8 + n(i, 1).min(7);
-                let (a, b, c) = (q(0), q(1), q(2));
-                let two = |x: u32| (x >> 3).min(2) * 3 + (x & 7).min(2);
-                m2 = 1 + two(a) as usize * 9 + two(c) as usize;
-                let e = exp.map_or(9, |e| if (e as u32 | 256) >> (i + 1) == c0 { (e >> i & 1) as u32 } else { 2 });
-                sc = [h(&[a, sel as u32, 1]), h(&[b, a, sel as u32, 2]), h(&[c, a, sel as u32, 3]), h(&[a, b, c, e, sel as u32]), h(&[two(a), two(b), two(c), e, sel as u32, c0])];
+        let exp = exp.map_or(0, |e| e as u32 | 256);
+        let w = self.w[sel * 256..].first_chunk_mut::<256>().unwrap();
+        self.bits += 8.0;
+        let r = 0.0015 + 0.012 / (1.0 + self.bits / 3e6);
+        for half in [4, 0] {
+            // What four bits need of a context is side by side, in one of two places.
+            let x: [u32; NCTX] = std::array::from_fn(|j| ctx[j] ^ c0.wrapping_mul(0x9E3779B1));
+            let mut line: [usize; NCTX] = std::array::from_fn(|j| j << (SLOTBITS - 4) | x[j].wrapping_mul(0x2545F491) as usize >> (36 - SLOTBITS));
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: prefetching can't fault.
+            for l in line { unsafe { std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(self.tab.as_ptr().wrapping_add(l) as *const i8) } }
+            for (l, x) in line.iter_mut().zip(x) {
+                let x = x.wrapping_mul(0x9E3779B1) | 1;
+                let (a, b) = (*l, *l ^ 1);
+                if self.tab[a].0[0] == x { continue }
+                if self.tab[b].0[0] == x { *l = b; continue }
+                *l = if self.tab[a].0[1] & 1023 <= self.tab[b].0[1] & 1023 { a } else { b };
+                self.tab[*l].0 = [1 << 31; 16];
+                self.tab[*l].0[0] = x;
             }
-            for j in 0..NT {
-                let x = if j < NCTX { ctx[j] ^ c0.wrapping_mul(0x9E3779B1) } else if m2 > 0 { sc[j - NCTX] } else { slot[j] = usize::MAX; continue };
-                let s = (x).wrapping_mul(0x2545F491) as usize >> (32 - SLOTBITS);
-                slot[j] = s;
-                let v = self.tab[j][s];
-                let n = v & 1023;
-                if n > 0 {
-                    let st = self.stretch[(v >> 20) as usize];
-                    inp[j] = st;
-                    inp[NT + j] = if n > 3 { st } else { 0.0 } + ((v >> 20) as f32 - 2048.0) / 1024.0;
+            let mut nib = 1;
+            for i in (half..half + 4).rev() {
+                // How many likely values begin with a 0 from here, and with a 1: 0, 1, 2 or more.
+                let mut q = [0usize; 3];
+                let mut halves = [[0u128; 2]; 3];
+                let e = if exp >> (i + 1) != c0 { 2 } else { (exp >> i & 1) as usize };
+                if kind > 0 {
+                    for j in 0..3 {
+                        halves[j] = if i == 7 { if kind == 1 { [0, sets[j]] } else { [sets[j], 0] } } else { [sets[j] & (1 << (1 << i)) - 1, sets[j] >> (1 << i)] };
+                        let n = |m: u128| (m != 0) as usize + (m & m.wrapping_sub(1) != 0) as usize;
+                        q[j] = n(halves[j][0]) * 3 + n(halves[j][1]);
+                    }
                 }
+                let at = [
+                    (q[0] * 9 + q[1]) * 4 + e << 2 | kind,
+                    1 << 16 | (q[0] * 81 + q[1] * 9 + q[2]) * 4 + e << 2 | kind,
+                    2 << 16 | (q[0].min(8) * 9 + q[2]) << 8 | c0 as usize,
+                ];
+                let mut v = [1u32 << 31; 16];
+                for j in 0..NCTX { v[j] = tab(line[j], nib, None, &mut self.tab) }
+                for j in 0..NSET { v[NCTX + j] = self.seen[at[j]] }
+                let e = [-1.0, 1.0, 0.0][e];
+                let w = &mut w[c0 as usize & 255].0;
+                let w2 = &mut self.w2[if kind > 0 { 1 << 14 | kind << 8 | q[0] * 9 + q[2] } else { sel2 << 8 | c0 as usize }].0;
+                // SAFETY: `WIDE` means there is AVX2.
+                #[cfg(target_arch = "x86_64")]
+                let (x, [p, a, b2]) = if WIDE { unsafe { wide::guess(&v, e, &self.stretch, w, w2) } } else { guess_plain(&v, e, &self.stretch, w, w2) };
+                #[cfg(not(target_arch = "x86_64"))]
+                let (x, [p, a, b2]) = guess_plain(&v, e, &self.stretch, w, w2);
+                let bit = ac.bit((b >> i & 1) as u32, ((p * 65536.0) as i32 as u32).clamp(1, 65535));
+                // each set learns from its own error, which keeps both honest
+                let to = bit as f32;
+                let g = [(to - a) * r, (to - b2) * r * 0.5];
+                #[cfg(target_arch = "x86_64")]
+                if WIDE { unsafe { wide::learn(&mut v, to * 4194303.0, &x, w, w2, g) } } else { learn_plain(&mut v, to * 4194303.0, &x, w, w2, g) }
+                #[cfg(not(target_arch = "x86_64"))]
+                learn_plain(&mut v, to * 4194303.0, &x, w, w2, g);
+                for j in 0..NCTX { tab(line[j], nib, Some(v[j]), &mut self.tab); }
+                for j in 0..NSET { self.seen[at[j]] = v[NCTX + j] }
+                for j in 0..3 { sets[j] = halves[j][bit as usize] }
+                c0 = c0 << 1 | bit;
+                nib = nib << 1 | bit as usize;
             }
-            inp[NIN - 1] = 0.3;
-            if let Some(e) = exp {
-                let e = e as u32 | 256;
-                if e >> (i + 1) == c0 {
-                    inp[NIN - 2] = if e >> i & 1 != 0 { 1.0 } else { -1.0 };
-                }
-            }
-            let w = &mut self.w[(f * 16 + conf) * 256 + c0 as usize];
-            let v = &mut self.w2[f * 256 + m2 + 100 * sel];
-            let (a, b2) = (dot(w, &inp), dot(v, &inp));
-            let p = squash((a + b2) * 0.5);
-            let bit = ac.bit((b >> i & 1) as u32, ((p * 65536.0) as u32).clamp(1, 65535));
-            // each set learns from its own error, which keeps both honest
-            self.bits += 1.0;
-            let r = 0.0015 + 0.012 / (1.0 + self.bits / 3e6);
-            let (ga, gb) = ((bit as f32 - squash(a)) * r, (bit as f32 - squash(b2)) * r * 0.5);
-            for ((w, v), x) in w.iter_mut().zip(v.iter_mut()).zip(&inp) {
-                *w += ga * x;
-                *v += gb * x;
-            }
-            for j in 0..NT {
-                if slot[j] == usize::MAX { continue }
-                let v = &mut self.tab[j][slot[j]];
-                let (p, n) = (*v >> 10, *v & 1023);
-                let r = self.rate[n as usize];
-                let p = if bit != 0 { p + (((4194303 - p) as u64 * r as u64) >> 16) as u32 } else { p - ((p as u64 * r as u64) >> 16) as u32 };
-                *v = p << 10 | (n + 1).min(if j < 2 || j >= NCTX { 250 } else { 60 });
-            }
-            c0 = c0 << 1 | bit;
         }
         c0 as u8
+    }
+}
+/// How many bits each context remembers, about.
+struct Limits([u32; 16]);
+const LIMIT: Limits = { let mut l = [60; 16]; l[0] = 250; l[1] = 250; l[NCTX] = 250; l[NCTX + 1] = 250; l[NCTX + 2] = 250; Limits(l) };
+/// Read a counter, or set it.
+#[inline(always)]
+fn tab(line: usize, i: usize, new: Option<u32>, t: &mut [Line]) -> u32 {
+    debug_assert!(line < t.len() && i < 16);
+    // SAFETY: `byte` makes lines from the context's number and as many bits as its table has, and 4 bits make `i`.
+    let v = unsafe { t.get_unchecked_mut(line).0.get_unchecked_mut(i) };
+    if let Some(n) = new { *v = n }
+    *v
+}
+
+/// The byte each context expects, and how likely the best of those is right. Most bytes need no more than that.
+struct Guesser {
+    tab: Vec<u32>,        // per context: byte, the one before, how often it was right (4 bits), wrong (2), 10 bits of hash
+    trust: Vec<u32>,      // counters as in `Mixer::tab`: is the guess right, if this voter, this sure of it, agrees (or not)?
+    w: Vec<Weights>,
+    w2: Vec<Weights>,
+    n: f32,
+}
+struct Guess { byte: u8, at: [usize; 15], v: [u32; 16], x: Row, p: [f32; 3], w: usize, w2: usize }
+impl Guesser {
+    fn new() -> Self {
+        Guesser { tab: vec![0; NCTX << GUESSBITS], trust: vec![1 << 31; 1 << 14 | 1 << 13], w: vec![Weights([0.15; NIN]); 128], w2: vec![Weights([0.15; NIN]); 256], n: 0.0 }
+    }
+    #[inline(always)]
+    fn guess<const WIDE: bool>(&mut self, ctx: &[u32; NCTX], f: usize, conf: usize, e: [Option<u8>; 2], len: [u32; 2], stretch: &[f32; 4096]) -> Option<Guess> {
+        let mut score = [0f32; 256];
+        let mut vote = [(0u8, 0usize); VOTERS]; // byte, and how sure, 0 = not at all
+        let slot: [usize; VOTERS] = std::array::from_fn(|j| if j < NCTX { j << GUESSBITS | ctx[j].wrapping_mul(0x2545F491) as usize >> (32 - GUESSBITS) } else { 0 });
+        let mut best = (0.0, 0u8);
+        for j in 0..VOTERS {
+            vote[j] = if j < NCTX {
+                let t = self.tab[slot[j]];
+                if t >> 22 != ctx[j] & 1023 { (0, 0) } else { (t as u8, (t >> 16 & 63) as usize) }
+            } else {
+                e[j - NCTX].map_or((0, 0), |b| (b, 1 + len[j - NCTX].min(15).max(len[j - NCTX].min(400) / 16) as usize))
+            };
+            let (b, sure) = vote[j];
+            if sure == 0 { continue }
+            let s = &mut score[b as usize];
+            *s += stretch[(self.trust[(f << 4 | j) << 7 | sure << 1 | 1] >> 20) as usize].max(0.01);
+            if *s > best.0 { best = (*s, b) }
+        }
+        if best.0 == 0.0 { return None }
+        let byte = best.1;
+        let mut agree = 0;
+        let at: [usize; 15] = std::array::from_fn(|j| if j < VOTERS {
+            let (b, sure) = vote[j];
+            let yes = sure > 0 && b == byte;
+            agree += yes as usize;
+            (f << 4 | j) << 7 | sure << 1 | yes as usize
+        } else { 1 << 14 | h(&[ctx[1], byte as u32]) as usize & 8191 });
+        let mut v = [1 << 31; 16];
+        for j in 0..15 { v[j] = self.trust[at[j]] }
+        let (w, w2) = (f << 4 | conf, f << 4 | agree);
+        let (a, b) = (&self.w[w].0, &self.w2[w2].0);
+        // SAFETY: `WIDE` means there is AVX2.
+        #[cfg(target_arch = "x86_64")]
+        let (x, p) = if WIDE { unsafe { wide::guess(&v, 0.0, stretch, a, b) } } else { guess_plain(&v, 0.0, stretch, a, b) };
+        #[cfg(not(target_arch = "x86_64"))]
+        let (x, p) = guess_plain(&v, 0.0, stretch, a, b);
+        Some(Guess { byte, at, v, x, p, w, w2 })
+    }
+    #[inline(always)]
+    fn learn<const WIDE: bool>(&mut self, g: Option<Guess>, ctx: &[u32; NCTX], b: u8) {
+        if let Some(mut g) = g {
+            self.n += 1.0;
+            let to = (b == g.byte) as u32 as f32;
+            let r = 0.0015 + 0.02 / (1.0 + self.n / 2e5);
+            let (w, w2) = (&mut self.w[g.w].0, &mut self.w2[g.w2].0);
+            let d = [(to - g.p[1]) * r, (to - g.p[2]) * r];
+            #[cfg(target_arch = "x86_64")]
+            if WIDE { unsafe { wide::learn(&mut g.v, to * 4194303.0, &g.x, w, w2, d) } } else { learn_plain(&mut g.v, to * 4194303.0, &g.x, w, w2, d) }
+            #[cfg(not(target_arch = "x86_64"))]
+            learn_plain(&mut g.v, to * 4194303.0, &g.x, w, w2, d);
+            for j in 0..15 { self.trust[g.at[j]] = g.v[j] }
+        }
+        for j in 0..NCTX {
+            let t = &mut self.tab[j << GUESSBITS | ctx[j].wrapping_mul(0x2545F491) as usize >> (32 - GUESSBITS)];
+            let tag = ctx[j] & 1023;
+            let (n, miss) = (*t >> 16 & 15, *t >> 20 & 3);
+            *t = if *t >> 22 != tag || n == 0 { tag << 22 | 1 << 16 | b as u32 }
+                else if *t as u8 == b { *t & !(63 << 16) | (n + 1).min(15) << 16 | (if n & 3 == 3 { miss.saturating_sub(1) } else { miss }) << 20 }
+                else if n > 3 { *t & !(63 << 16) | n / 3 << 16 | (miss + 1).min(3) << 20 }
+                else { tag << 22 | (miss + 1).min(3) << 20 | 1 << 16 | b as u32 };
+        }
     }
 }
 
@@ -643,9 +793,12 @@ struct Codec<'a> {
     ac: Ac<'a>,
     midi: Midi,
     mix: Mixer,
+    guess: Guesser,
     long: Finder,
     short: Finder,
     flag: Flag,
+    runs: Num,
+    st: Num,
 }
 fn hash(b: &[u8]) -> u64 {
     let (mut x, mut y) = (b.len() as u64 ^ 0x9E3779B97F4A7C15, 0x1234567u64);
@@ -663,7 +816,7 @@ fn hash(b: &[u8]) -> u64 {
 }
 impl<'a> Codec<'a> {
     fn new(ac: Ac<'a>) -> Self {
-        Codec { ac, midi: Midi::new(), mix: Mixer::new(), long: Finder::new(LONG, 22), short: Finder::new(SHORT, 18), flag: Flag::new() }
+        Codec { runs: Num::new(), st: Num::new(), ac, midi: Midi::new(), mix: Mixer::new(), guess: Guesser::new(), long: Finder::new(LONG, 22), short: Finder::new(SHORT, 18), flag: Flag::new() }
     }
     /// At an event start, with a good match: copy the predicted event if a coded flag says so.
     fn follow(&mut self, hist: &mut [u8], p: usize, end: usize) -> usize {
@@ -673,18 +826,18 @@ impl<'a> Codec<'a> {
         if n > end - p { return 0 }
         let hit = self.ac.out.is_some() && hist[q..q + n] == hist[p..p + n];
         let len = self.long.m.len;
-        let hit = if len > 1500 { self.flag.quick(&mut self.ac, hit, len) } else {
+        let hit = {
             let m = &mut self.midi;
-            m.find_due();
             let (dz, k) = (hist[q] != 0, hist[q + n.max(2) - 2] as u32);
             let s = (st as usize & 15) << 7 | k as usize & 127;
-            let (live, due) = (m.head[s] != 0 && m.alive(m.head[s]), m.due[s] != 0 && !dz);
+            let (live, due) = m.due(s);
+            let due = due && !dz;
             let other = self.short.tab[self.short.slot(hist, p)] as usize; // what followed last time
             let agree = if p < SHORT || other == 0 || other == q { 0 } else if hist[other..p].get(..n) == Some(&hist[q..q + n]) { 1 } else { 2 };
             let l = len.max(1).ilog2();
             let (e, pst) = (m.ev[0], st as u32);
             let note = (pst >> 4) << 3 | (live as u32) << 2 | (due as u32) << 1 | dz as u32;
-            let due_left = m.chn[st as usize & 15][2].min(3) as u32;
+            let left = [m.live, m.free][(pst >> 4 & 1) as usize][st as usize & 15].count_ones().min(6);
             let c = [
                 h(&[l, self.long.m.miss.min(3)]),
                 h(&[pst, e >> 16, dz as u32, agree]),
@@ -692,14 +845,14 @@ impl<'a> Codec<'a> {
                 h(&[note, k.wrapping_sub(e >> 8 & 255), (e >> 8 & 255).wrapping_sub(m.ev[1] >> 8 & 255), agree]),
                 h(&[pst, k, e]),
                 h(&[agree, len.min(255), note]),
-                h(&[note, due_left, m.run[0].min(20), agree]),
+                h(&[note, left, m.run[0].min(20), agree]),
                 h(&[pst, k, m.run[0].min(20), self.long.m.miss.min(3)]),
             ];
-            self.flag.code(&mut self.ac, hit, &c, (agree * 16 + l.min(15)) as usize, &self.mix.stretch)
+            self.flag.code(&mut self.ac, hit, &c, (agree * 16 + l.min(15)) as usize, &self.mix.stretch[..])
         };
         if !hit { return 0 }
         // ponytail: deep inside long matches only some positions are indexed; the source already is
-        if p >= 1 && (len < 1024 || p & 1023 < 16) { self.short.index(hist, p, false) }
+        if len < 1024 || p & 1023 < 16 { self.short.index(hist, p, false) }
         for i in 0..n {
             let b = hist[q + i];
             hist[p + i] = b;
@@ -712,11 +865,67 @@ impl<'a> Codec<'a> {
         self.short.m = Match::default();
         n
     }
+    /// At an event start, deep in a match: how many bytes of whole events it goes on for. The model skips most of them.
+    fn run(&mut self, hist: &mut [u8], p: usize, end: usize) -> Res<usize> {
+        let q = self.long.m.ptr;
+        let most = (end - p).min(self.midi.left as usize);
+        let (mut n, mut seen, mut st) = (0, 0, self.midi.st); // the model goes on `seen` bytes before the end, with status `st`
+        if self.ac.out.is_some() {
+            let mut same = 0;
+            while same + 8 <= most && rd8(hist, q + same) == rd8(hist, p + same) { same += 8 }
+            while same < most && hist[q + same] == hist[p + same] { same += 1 }
+            let (mut s, mut from) = (st, 0);
+            while let Some(e) = next_event(&hist[..p + same], p + n, &mut s) {
+                n = e - p;
+                if n + TAIL <= same { (from, st) = (n, s) }
+            }
+            // (the last few events may not be whole)
+            seen = n - from;
+        }
+        n = self.runs.code(&mut self.ac, n as u32) as usize;
+        if n > most { return Err("bad run".into()) }
+        if n > TAIL {
+            seen = self.st.code(&mut self.ac, (seen as u32).wrapping_sub(TAIL as u32 - 64)).wrapping_add(TAIL as u32 - 64) as usize;
+            st = self.st.code(&mut self.ac, st as u32 | 1 << 20) as u8;
+            if seen == 0 || seen > n { return Err("bad run".into()) }
+        } else { seen = n }
+        let (mut i, d) = (0, p - q);
+        while i < n {
+            let k = (n - i).min(d);
+            hist.copy_within(q + i..q + i + k, p + i);
+            i += k;
+        }
+        if seen < n {
+            self.midi.left -= (n - seen) as u32;
+            self.midi.reset();
+            self.midi.st = st;
+        }
+        for &b in &hist[p + n - seen..p + n] { self.midi.step(b) }
+        let m = &mut self.long.m;
+        *m = Match { ptr: q + n, len: m.len.saturating_add(n as u32), miss: 0 };
+        self.short.m = Match::default();
+        Ok(n)
+    }
     /// Code hist[p..p+u.len] (decoding: fill it in).
-    fn unit(&mut self, hist: &mut [u8], mut p: usize, u: Unit, tick: Tick) -> Res<()> {
+    fn unit(&mut self, hist: &mut [u8], p: usize, u: Unit, tick: Tick) -> Res<()> {
+        // Same floats either way, one is faster.
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: it is there.
+            return unsafe { self.unit_avx2(hist, p, u, tick) };
+        }
+        self.unit_any::<false>(hist, p, u, tick)
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn unit_avx2(&mut self, hist: &mut [u8], p: usize, u: Unit, tick: Tick) -> Res<()> {
+        self.unit_any::<true>(hist, p, u, tick)
+    }
+    #[inline(always)]
+    fn unit_any<const WIDE: bool>(&mut self, hist: &mut [u8], mut p: usize, u: Unit, tick: Tick) -> Res<()> {
         let end = p + u.len;
         self.midi.start(u.cont);
-        let mut told = p;
+        let (mut told, mut ran) = (p, false);
         while p < end {
             if p - told >= 1 << 16 {
                 tick((p - told) as u64);
@@ -727,26 +936,39 @@ impl<'a> Codec<'a> {
                 self.long.index(hist, p, true);
                 if self.long.m.len < MINRUN { self.short.index(hist, p, true) }
             }
-            if ev && self.long.m.len >= MINRUN {
+            if ev && self.long.m.len >= RUN && !ran {
+                p += self.run(hist, p, end)?;
+                ran = true; // and what comes now is something else
+                continue;
+            }
+            if ev && self.long.m.len >= MINRUN && !ran {
                 let n = self.follow(hist, p, end);
                 if n > 0 {
                     p += n;
                     continue;
                 }
             }
-            let mut c = [0u32; NCTX];
-            self.midi.contexts(&mut c);
+            ran = false;
+            let mut c = self.midi.contexts();
             let (e1, e2) = (self.long.expect(hist), self.short.expect(hist));
             let q = |m: &Match| if m.ptr == 0 { 0 } else { 1 + m.len.min(15).max(m.len.min(400) / 16) };
             let f = self.midi.f as usize;
-            c[13] = h(&[e1.map_or(999, |x| x as u32), q(&self.long.m), f as u32, 77]);
-            c[14] = h(&[e2.map_or(999, |x| x as u32), q(&self.short.m), f as u32, 78]);
-            c[15] = h(&[e1.map_or(999, |x| x as u32), e2.map_or(999, |x| x as u32), self.midi.ev[0] >> 8, f as u32]);
+            c[9] = h(&[e1.map_or(999, |x| x as u32), q(&self.long.m), f as u32, 77]);
+            c[10] = h(&[e2.map_or(999, |x| x as u32), q(&self.short.m), f as u32, 78]);
+            c[11] = h(&[e1.map_or(999, |x| x as u32), e2.map_or(999, |x| x as u32), self.midi.ev[0] >> 8, f as u32]);
             let lv = |m: &Match| match (m.ptr, m.len) { (0, _) => 0, (_, 0) => 1, (_, 1..=15) => 2, _ => 3 };
             let conf = lv(&self.long.m) * 4 + lv(&self.short.m);
-            let sets = self.midi.candidates().then_some(&self.midi.sets);
-            let sel = (self.midi.f == F::D1 && self.midi.st >> 4 == 9) as usize;
-            let b = self.mix.byte(&mut self.ac, hist[p], &c, f, conf, e1.or(e2), sets, sel);
+            let ty = (self.midi.st as usize >> 4) & 7;
+            let g = self.guess.guess::<WIDE>(&c, f, conf, [e1, e2], [self.long.m.len, self.short.m.len], &self.mix.stretch);
+            let mut b = None;
+            if let Some(g) = &g {
+                if g.p[0] > 0.5 && self.ac.bit((hist[p] == g.byte) as u32, ((g.p[0] * 65536.0) as i32 as u32).clamp(1, 65535)) != 0 { b = Some(g.byte) }
+            }
+            let b = b.unwrap_or_else(|| {
+                let (sets, kind) = self.midi.likely();
+                self.mix.byte::<WIDE>(&mut self.ac, hist[p], &c, f * 16 + conf, f * 8 + ty, e1.or(e2), sets, kind)
+            });
+            self.guess.learn::<WIDE>(g, &c, b);
             hist[p] = b;
             p += 1;
             self.long.next(hist, b);
@@ -760,32 +982,30 @@ impl<'a> Codec<'a> {
 }
 fn pack_block(raw: &mut [u8], units: &[Unit], fast: bool, tick: Tick) -> Res<Vec<u8>> {
     if fast { return fast::pack(raw, units, tick) }
-    let mut out = vec![];
-    {
-        let mut c = Codec::new(Ac::enc(&mut out));
-        let mut p = 0;
-        for &u in units {
-            c.unit(raw, p, u, tick)?;
-            p += u.len;
-        }
-        c.ac.finish()?;
+    let mut c = Codec::new(Ac::enc());
+    let mut p = 0;
+    for &u in units {
+        c.unit(raw, p, u, tick)?;
+        p += u.len;
     }
-    Ok(out)
+    Ok(c.ac.finish())
 }
-fn unpack_block(comp: &[u8], units: &[Unit], want: Option<u64>, fast: bool, mut raw: Vec<u8>, tick: Tick) -> Res<Vec<u8>> {
+fn unpack_block(comp: &[u8], units: &[Unit], want: Option<u64>, ix: &Index, mut raw: Vec<u8>, tick: Tick) -> Res<Vec<u8>> {
     let len = units.iter().map(|u| u.len).sum();
-    if fast {
+    if ix.fast {
         let raw = fast::unpack(comp, len, raw)?;
         tick(len as u64);
         return if want.is_none_or(|h| hash(&raw) == h) { Ok(raw) } else { Err("block checksum mismatch".into()) };
     }
     raw.clear();
     raw.resize(len, 0);
-    let mut c = Codec::new(Ac::dec(comp));
-    let mut p = 0;
-    for &u in units {
-        c.unit(&mut raw, p, u, tick)?;
-        p += u.len;
+    if ix.old { old::unpack(comp, units, &mut raw, tick)? } else {
+        let mut c = Codec::new(Ac::dec(comp));
+        let mut p = 0;
+        for &u in units {
+            c.unit(&mut raw, p, u, tick)?;
+            p += u.len;
+        }
     }
     if want.is_some_and(|h| hash(&raw) != h) { return Err("block checksum mismatch".into()) }
     Ok(raw)
@@ -795,6 +1015,7 @@ fn unpack_block(comp: &[u8], units: &[Unit], want: Option<u64>, fast: bool, mut 
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Index {
     pub fast: bool,
+    pub old: bool, // packed with an early max mode
     pub files: Vec<(String, Vec<u32>)>, // name, and the unit numbers it is made of (repeats = duplicate tracks)
     pub units: Vec<Unit>,
     pub blocks: Vec<(usize, usize, u64)>, // units in block, compressed size, hash of raw bytes
@@ -934,12 +1155,12 @@ impl Index {
     pub fn read(r: &mut dyn Read) -> Res<Index> {
         let mut m = [0u8; 17];
         r.read_exact(&mut m)?;
-        if m[..4] != MAGIC[..] || !matches!(m[4], b'1'..=b'4') { return Err("not a midz archive".into()) }
+        if m[..4] != MAGIC[..] || !matches!(m[4], b'1'..=b'5') { return Err("not a midz archive".into()) }
         let mut v = vec![];
         Read::take(&mut *r, u32::from_le_bytes(m[5..9].try_into()?) as u64).read_to_end(&mut v)?;
         if hash(&v) != u64::from_le_bytes(m[9..17].try_into()?) { return Err("index checksum mismatch".into()) }
         let ix = if m[4] < b'3' { Index::old(&mut Ac::dec(&v[..]))? } else { Index::parse(&v)? };
-        Ok(Index { fast: matches!(m[4], b'2' | b'3'), ..ix })
+        Ok(Index { fast: matches!(m[4], b'2' | b'3'), old: matches!(m[4], b'1' | b'4'), ..ix })
     }
 }
 
@@ -1057,7 +1278,7 @@ pub fn pack(files: Vec<(String, Box<dyn Read + '_>)>, out: &mut dyn Write, size:
     let v = ix.write()?;
     ix.fast = fast;
     out.write_all(MAGIC)?;
-    out.write_all(if fast { b"3" } else { b"4" })?;
+    out.write_all(if fast { b"3" } else { b"5" })?;
     out.write_all(&(v.len() as u32).to_le_bytes())?;
     out.write_all(&hash(&v).to_le_bytes())?;
     out.write_all(&v)?;
@@ -1158,7 +1379,7 @@ impl Flow {
                 // byte 7 of an .xz names its checksum, 0 = none
                 let want = (self.check || !self.ix.fast || c.get(7) == Some(&0)).then_some(self.ix.blocks[i].2);
                 let units = &self.ix.units[self.start[i]..self.start[i + 1]];
-                block.bytes = unpack_block(&c, units, want, self.ix.fast, std::mem::take(&mut block.bytes), tick).map_err(|e| format!("block {i}: {e}"))?;
+                block.bytes = unpack_block(&c, units, want, &self.ix, std::mem::take(&mut block.bytes), tick).map_err(|e| format!("block {i}: {e}"))?;
                 Ok(Arc::new(block))
             });
             self.ready.lock().unwrap().0.insert(i, d);
@@ -1347,5 +1568,38 @@ mod tests {
             let n = trip(&all, fast);
             assert!(n < 80_000, "{n}");
         }
+    }
+    /// The plain steps and the AVX2 ones must give the same floats, or archives would depend on the CPU.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn same_floats_without_avx2() {
+        if !is_x86_feature_detected!("avx2") { return }
+        let mut r = 1u64;
+        let mut rnd = move || { r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (r >> 32) as u32 };
+        let m = Mixer::new();
+        let (mut w, mut w2) = ([0.15; NIN], [0.15; NIN]);
+        let mut v: [u32; 16] = std::array::from_fn(|_| rnd() & !1023);
+        for i in 0..200_000 {
+            if i % 50 == 0 { v = std::array::from_fn(|_| rnd() & !(1023 - (rnd() & 255))) }
+            let (e, to) = ((rnd() % 3) as f32 - 1.0, (rnd() % 2) as f32);
+            let a = guess_plain(&v, e, &m.stretch, &w, &w2);
+            // SAFETY: AVX2 is there.
+            let b = unsafe { wide::guess(&v, e, &m.stretch, &w, &w2) };
+            let bits = |x: &(Row, [f32; 3])| x.0.iter().chain(&x.1).map(|f| f.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&a), bits(&b), "{i}");
+            let g = [(to - a.1[1]) * 0.02, (to - a.1[2]) * 0.01];
+            let (mut v_, mut w_, mut w2_) = (v, w, w2);
+            learn_plain(&mut v, to * 4194303.0, &a.0, &mut w, &mut w2, g);
+            unsafe { wide::learn(&mut v_, to * 4194303.0, &a.0, &mut w_, &mut w2_, g) }
+            assert!(v == v_ && w == w_ && w2 == w2_, "{i}");
+        }
+    }
+    /// Archives from the first max mode are still read.
+    #[test]
+    fn old_max() {
+        let arc = include_bytes!("../tests/old_max.midz");
+        let mut v = vec![];
+        Reader::new(&arc[..], 0, 2).unwrap().read_to_end(&mut v).unwrap();
+        assert_eq!((v.len(), hash(&v)), (67238, 4689448489208279269));
     }
 }

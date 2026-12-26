@@ -57,7 +57,7 @@ class Midz:
     def __init__(self, path):
         self.f = open(path, "rb")
         magic, kind, size, _hash = struct.unpack("<4scIQ", self.f.read(17))
-        if magic != b"MIDZ" or kind not in b"34":
+        if magic != b"MIDZ" or kind not in b"345":
             raise ValueError("not a midz archive this can read")
         self.fast = kind == b"3"
         b, p = lzma.decompress(self.f.read(size)), 0
