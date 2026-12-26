@@ -9,7 +9,7 @@ midz x in.midz [dir]         extract
 midz t in.midz               test
 midz l in.midz               list files and track starts
 midz p in.midz [file [trk]]  stream a file (or one track, numbered as in `l`) to stdout
-in.midz can be - for stdin. Options: -f fast to unpack, a bit bigger; -jN threads (about 350 MB of RAM each), -bN MiB per block (default 64)";
+in.midz can be - for stdin. Options: -m max: smallest, but slow both ways; -jN threads (with -m, about 350 MB of RAM each), -bN MiB per block (default 64)";
 
 /// Run `f` with a progress bar on stderr, if that is a terminal. `total` 0 = not known.
 /// `f`'s ticks add up to `total`; `size` is what that is in MIDI bytes, for the speed.
@@ -48,10 +48,10 @@ fn bar(done: u64, total: u64, size: u64, secs: f64, rate: f64) -> String {
 fn run() -> Res<()> {
     let mut threads = std::thread::available_parallelism()?.get();
     let mut block = BLOCK << 20;
-    let mut fast = false;
+    let mut fast = true;
     let mut s = vec![];
     for a in std::env::args().skip(1) {
-        if a == "-f" { fast = true } else if let Some(n) = a.strip_prefix("-j") { threads = n.parse::<usize>()?.max(1) } else if let Some(n) = a.strip_prefix("-b") { block = n.parse::<usize>()?.clamp(1, 2048) << 20 } else { s.push(a) }
+        if a == "-m" { fast = false } else if let Some(n) = a.strip_prefix("-j") { threads = n.parse::<usize>()?.max(1) } else if let Some(n) = a.strip_prefix("-b") { block = n.parse::<usize>()?.clamp(1, 2048) << 20 } else { s.push(a) }
     }
     let s: Vec<&str> = s.iter().map(|x| x.as_str()).collect();
     let open = |f: &str| -> Res<Box<dyn Read + Send>> {
