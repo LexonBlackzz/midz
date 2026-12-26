@@ -1,10 +1,10 @@
 //! midz: compressed archive format for (black) MIDIs. Multithreaded, seekable and streamable.
 //!
-//!   "MIDZ1", u32 index size, u64 index hash, index, blocks...
+//!   "MIDZ", '1' (small) or '2' (fast), u32 index size, u64 index hash, index, blocks...
 //!
 //! The index lists every file's tracks, their sizes, and which block they sit in; track starts are the
 //! running sums. Identical tracks are stored once. Blocks decode independently of each other.
-//! A block is [run of the predicted match, any length] + context-mixed literals. The MIDI parser only
+//! Fast blocks are described in fast.rs. A small one is [run of the predicted match, any length] + context-mixed literals. The MIDI parser only
 //! supplies *predictions*, so any input round-trips, valid MIDI or not.
 use std::collections::{BTreeMap, HashMap};
 use std::hash::Hasher;
@@ -12,8 +12,10 @@ use std::io::{self, Read, Write};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 
+mod fast;
+
 pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
-pub const MAGIC: &[u8; 5] = b"MIDZ1";
+pub const MAGIC: &[u8; 4] = b"MIDZ"; // then '1' = small (context mixing), '2' = fast (LZMA2)
 pub const BLOCK: usize = 64; // default MiB of raw MIDI per block; bigger = smaller archive, less parallel
 const MINRUN: u32 = 12; // matched bytes needed before we bother coding a run
 const LONG: usize = 24; // bytes hashed by the long / short match finders
@@ -747,7 +749,8 @@ impl<'a> Codec<'a> {
         Ok(())
     }
 }
-fn pack_block(raw: &mut [u8], units: &[Unit]) -> Res<Vec<u8>> {
+fn pack_block(raw: &mut [u8], units: &[Unit], fast: bool) -> Res<Vec<u8>> {
+    if fast { return fast::pack(raw, units) }
     let mut out = vec![];
     {
         let mut c = Codec::new(Ac::enc(&mut out));
@@ -760,8 +763,13 @@ fn pack_block(raw: &mut [u8], units: &[Unit]) -> Res<Vec<u8>> {
     }
     Ok(out)
 }
-fn unpack_block(comp: &[u8], units: &[Unit], want: u64) -> Res<Vec<u8>> {
-    let mut raw = vec![0; units.iter().map(|u| u.len).sum()];
+fn unpack_block(comp: &[u8], units: &[Unit], want: u64, fast: bool) -> Res<Vec<u8>> {
+    let len = units.iter().map(|u| u.len).sum();
+    if fast {
+        let raw = fast::unpack(comp, len)?;
+        return if hash(&raw) == want { Ok(raw) } else { Err("block checksum mismatch".into()) };
+    }
+    let mut raw = vec![0; len];
     let mut c = Codec::new(Ac::dec(comp));
     let mut p = 0;
     for &u in units {
@@ -775,6 +783,7 @@ fn unpack_block(comp: &[u8], units: &[Unit], want: u64) -> Res<Vec<u8>> {
 // ---------- index ----------
 #[derive(Default, Debug, PartialEq)]
 pub struct Index {
+    pub fast: bool,
     pub files: Vec<(String, Vec<u32>)>, // name, and the unit numbers it is made of (repeats = duplicate tracks)
     pub units: Vec<Unit>,
     pub blocks: Vec<(usize, usize, u64)>, // units in block, compressed size, hash of raw bytes
@@ -837,11 +846,11 @@ impl Index {
     pub fn read(r: &mut dyn Read) -> Res<Index> {
         let mut m = [0u8; 17];
         r.read_exact(&mut m)?;
-        if m[..5] != MAGIC[..] { return Err("not a midz archive".into()) }
+        if m[..4] != MAGIC[..] || !matches!(m[4], b'1' | b'2') { return Err("not a midz archive".into()) }
         let mut v = vec![];
         Read::take(&mut *r, u32::from_le_bytes(m[5..9].try_into()?) as u64).read_to_end(&mut v)?;
         if hash(&v) != u64::from_le_bytes(m[9..17].try_into()?) { return Err("index checksum mismatch".into()) }
-        let mut x = Index::default();
+        let mut x = Index { fast: m[4] == b'2', ..Default::default() };
         x.code(&mut Ac::dec(&v[..]))?;
         Ok(x)
     }
@@ -934,7 +943,7 @@ impl Packer<'_> {
     }
 }
 /// Compress `files` (name, reader). The archive is small, so it is built in memory and the index goes first.
-pub fn pack(files: Vec<(String, Box<dyn Read + '_>)>, out: &mut dyn Write, size: usize, threads: usize) -> Res<Index> {
+pub fn pack(files: Vec<(String, Box<dyn Read + '_>)>, out: &mut dyn Write, size: usize, threads: usize, fast: bool) -> Res<Index> {
     let (send, recv) = sync_channel::<(usize, Vec<u8>, Vec<Unit>)>(1);
     let recv = Mutex::new(recv);
     let done = Mutex::new(BTreeMap::new());
@@ -943,7 +952,7 @@ pub fn pack(files: Vec<(String, Box<dyn Read + '_>)>, out: &mut dyn Write, size:
             s.spawn(|| loop {
                 let job = recv.lock().unwrap().recv();
                 let Ok((i, mut raw, us)) = job else { return };
-                let c = pack_block(&mut raw, &us).expect("writing to memory");
+                let c = pack_block(&mut raw, &us, fast).expect("writing to memory");
                 done.lock().unwrap().insert(i, c);
             });
         }
@@ -959,7 +968,9 @@ pub fn pack(files: Vec<(String, Box<dyn Read + '_>)>, out: &mut dyn Write, size:
     let mut ac = Ac::enc(&mut v);
     ix.code(&mut ac)?;
     ac.finish()?;
+    ix.fast = fast;
     out.write_all(MAGIC)?;
+    out.write_all(if fast { b"2" } else { b"1" })?;
     out.write_all(&(v.len() as u32).to_le_bytes())?;
     out.write_all(&hash(&v).to_le_bytes())?;
     out.write_all(&v)?;
@@ -1001,7 +1012,7 @@ pub fn stream(ix: &Index, r: &mut (dyn Read + Send), order: &[u32], threads: usi
                 }
                 drop(g);
                 let d = match comp {
-                    Ok(c) => unpack_block(&c, &ix.units[start[i]..start[i + 1]], ix.blocks[i].2).map_err(|e| format!("block {i}: {e}")),
+                    Ok(c) => unpack_block(&c, &ix.units[start[i]..start[i + 1]], ix.blocks[i].2, ix.fast).map_err(|e| format!("block {i}: {e}")),
                     Err(e) => Err(e.to_string()),
                 };
                 ready.lock().unwrap().0.insert(i, d.map(Arc::new));
@@ -1067,10 +1078,10 @@ impl Read for Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn trip(files: &[Vec<u8>]) -> usize {
+    fn trip(files: &[Vec<u8>], fast: bool) -> usize {
         let v = files.iter().enumerate().map(|(i, f)| (format!("{i}"), Box::new(&f[..]) as Box<dyn Read>)).collect();
         let mut arc = vec![];
-        let ix = pack(v, &mut arc, 1 << 20, 4).unwrap();
+        let ix = pack(v, &mut arc, 1 << 20, 4, fast).unwrap();
         let get = |arc: &[u8]| -> Res<Vec<Vec<u8>>> {
             let mut r = arc;
             let got = Index::read(&mut r)?;
@@ -1112,7 +1123,10 @@ mod tests {
         let mut broken = midi.clone();
         for _ in 0..500 { let i = rnd() % broken.len(); broken[i] = rnd() as u8 }
         let big = mk(&trk.iter().copied().cycle().take(5 << 20).collect::<Vec<_>>()); // several blocks
-        let n = trip(&[midi.clone(), vec![], vec![7], noise, broken, midi[..midi.len() - 77].to_vec(), big, midi]);
-        assert!(n < 80_000, "{n}");
+        let all = [midi.clone(), vec![], vec![7], noise, broken, midi[..midi.len() - 77].to_vec(), big, midi];
+        for fast in [false, true] {
+            let n = trip(&all, fast);
+            assert!(n < 80_000, "{n}");
+        }
     }
 }
