@@ -1,8 +1,7 @@
 //! midz: compressed archive format for (black) MIDIs. Multithreaded, seekable and streamable.
 //!
-//!   "MIDZ", '6' (fast) or '5' (max), u32 index size, u64 index hash, index, blocks...
+//!   "MIDZ", '1' (the version), 'f' (fast) or 'm' (max), u32 index size, u64 index hash, index, blocks...
 //!   FORMAT.md has the details, for whoever wants to write their own reader.
-//!   ('1' to '4' are from early versions. They are still read.)
 //!
 //! The index lists every file's tracks, their sizes, and which block they sit in; track starts are the
 //! running sums. Identical tracks are stored once. Blocks decode independently of each other.
@@ -16,13 +15,12 @@ use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 
 mod fast;
-mod old;
 use fast::{get, put};
 
 /// Called from any thread with a number of raw bytes just dealt with.
 pub type Tick<'a> = &'a (dyn Fn(u64) + Sync);
 pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
-pub const MAGIC: &[u8; 4] = b"MIDZ"; // then '6' = fast (LZMA2), '5' = max (context mixing)
+pub const MAGIC: &[u8; 5] = b"MIDZ1"; // with the version; then 'f' = fast (LZMA2), 'm' = max (context mixing)
 pub const BLOCK: usize = 64; // default MiB of raw MIDI per block; bigger = smaller archive, less parallel
 const MINRUN: u32 = 12; // matched bytes needed before we bother coding a run
 const LONG: usize = 24; // bytes hashed by the long / short match finders
@@ -78,9 +76,6 @@ impl<'a> Ac<'a> {
             self.hi = self.hi << 8 | 255;
         }
     }
-    fn flat(&mut self, n: u32) -> u64 {
-        (0..n).fold(0, |r, _| r << 1 | self.bit(0, 32768) as u64)
-    }
     fn finish(self) -> Vec<u8> {
         let mut w = self.out.unwrap();
         w.extend(self.lo.wrapping_add(1).max(self.lo).to_be_bytes());
@@ -99,7 +94,6 @@ impl Num {
         if b != 0 { *p += (65535 - *p) >> 4 } else { *p -= *p >> 4 }
         b
     }
-    fn read(&mut self, ac: &mut Ac) -> u32 { self.code(ac, 0) }
     fn code(&mut self, ac: &mut Ac, v: u32) -> u32 {
         let v = v as u64 + 1;
         let mut n = 1usize;
@@ -990,22 +984,20 @@ fn pack_block(raw: &mut [u8], units: &[Unit], fast: bool, tick: Tick) -> Res<Vec
     }
     Ok(c.ac.finish())
 }
-fn unpack_block(comp: &[u8], units: &[Unit], want: Option<u64>, ix: &Index, mut raw: Vec<u8>, tick: Tick) -> Res<Vec<u8>> {
+fn unpack_block(comp: &[u8], units: &[Unit], want: Option<u64>, fast: bool, mut raw: Vec<u8>, tick: Tick) -> Res<Vec<u8>> {
     let len = units.iter().map(|u| u.len).sum();
-    if ix.fast {
-        let raw = if ix.old { old::unpack_fast(comp, len, raw)? } else { fast::unpack(comp, len, raw)? };
+    if fast {
+        let raw = fast::unpack(comp, len, raw)?;
         tick(len as u64);
         return if want.is_none_or(|h| hash(&raw) == h) { Ok(raw) } else { Err("block checksum mismatch".into()) };
     }
     raw.clear();
     raw.resize(len, 0);
-    if ix.old { old::unpack(comp, units, &mut raw, tick)? } else {
-        let mut c = Codec::new(Ac::dec(comp));
-        let mut p = 0;
-        for &u in units {
-            c.unit(&mut raw, p, u, tick)?;
-            p += u.len;
-        }
+    let mut c = Codec::new(Ac::dec(comp));
+    let mut p = 0;
+    for &u in units {
+        c.unit(&mut raw, p, u, tick)?;
+        p += u.len;
     }
     if want.is_some_and(|h| hash(&raw) != h) { return Err("block checksum mismatch".into()) }
     Ok(raw)
@@ -1015,7 +1007,6 @@ fn unpack_block(comp: &[u8], units: &[Unit], want: Option<u64>, ix: &Index, mut 
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Index {
     pub fast: bool,
-    pub old: bool, // packed by an early version
     pub files: Vec<(String, Vec<u32>)>, // name, and the unit numbers it is made of (repeats = duplicate tracks)
     pub units: Vec<Unit>,
     pub blocks: Vec<(usize, usize, u64)>, // units in block, compressed size, hash of raw bytes
@@ -1105,41 +1096,6 @@ impl Index {
         if left != 0 { return Err(bad.into()) }
         Ok(ix)
     }
-    /// The index of archives '1' and '2', arithmetic coded. Only read any more.
-    fn old(ac: &mut Ac) -> Res<Index> {
-        let mut x = Index::default();
-        let mut n: Vec<Num> = (0..8).map(|_| Num::new()).collect();
-        let len = |n: &mut Num, ac: &mut Ac| -> Res<usize> {
-            let l = n.read(ac) as usize;
-            if l > 1 << 26 || ac.over > 8 { Err("corrupt index".into()) } else { Ok(l) }
-        };
-        let mut prev = [0u32; 2];
-        for _ in 0..len(&mut n[0], ac)? {
-            // lengths repeat a lot: "same as last", "same as the one before", or new
-            let l = match n[1].read(ac) { 0 => prev[0], 1 => prev[1], _ => n[2].read(ac) };
-            if l != prev[0] { prev = [l, prev[0]] }
-            x.units.push(Unit { len: l as usize, cont: n[3].read(ac) != 0 });
-        }
-        let mut left = x.units.len();
-        for _ in 0..len(&mut n[0], ac)? {
-            let b = (n[4].read(ac) as usize, n[5].read(ac) as usize, ac.flat(64));
-            left = left.checked_sub(b.0).ok_or("corrupt index")?;
-            x.blocks.push(b);
-        }
-        for _ in 0..len(&mut n[0], ac)? {
-            let name = (0..len(&mut n[0], ac)?).map(|_| ac.flat(8) as u8).collect();
-            let (mut us, mut last) = (vec![], 0u32); // tracks usually refer to the unit after the previous one
-            for _ in 0..len(&mut n[0], ac)? {
-                let u = last.wrapping_add(n[6].read(ac)).wrapping_sub(1 << 20);
-                last = u.wrapping_add(1);
-                if u as usize >= x.units.len() { return Err("corrupt index".into()) }
-                us.push(u);
-            }
-            x.files.push((String::from_utf8(name)?, us));
-        }
-        if left != 0 || ac.over > 8 { return Err("corrupt index".into()) }
-        Ok(x)
-    }
     /// unit -> (block, offset in block)
     pub fn places(&self) -> Vec<(usize, usize)> {
         let mut v = Vec::with_capacity(self.units.len());
@@ -1153,14 +1109,14 @@ impl Index {
         v
     }
     pub fn read(r: &mut dyn Read) -> Res<Index> {
-        let mut m = [0u8; 17];
+        let mut m = [0u8; 18];
         r.read_exact(&mut m)?;
-        if m[..4] != MAGIC[..] || !matches!(m[4], b'1'..=b'6') { return Err("not a midz archive".into()) }
+        if m[..4] != MAGIC[..4] { return Err("not a midz archive".into()) }
+        if m[4] != MAGIC[4] || !matches!(m[5], b'f' | b'm') { return Err("this midz archive needs another version of midz".into()) }
         let mut v = vec![];
-        Read::take(&mut *r, u32::from_le_bytes(m[5..9].try_into()?) as u64).read_to_end(&mut v)?;
-        if hash(&v) != u64::from_le_bytes(m[9..17].try_into()?) { return Err("index checksum mismatch".into()) }
-        let ix = if m[4] < b'3' { Index::old(&mut Ac::dec(&v[..]))? } else { Index::parse(&v)? };
-        Ok(Index { fast: matches!(m[4], b'2' | b'3' | b'6'), old: m[4] < b'5', ..ix })
+        Read::take(&mut *r, u32::from_le_bytes(m[6..10].try_into()?) as u64).read_to_end(&mut v)?;
+        if hash(&v) != u64::from_le_bytes(m[10..18].try_into()?) { return Err("index checksum mismatch".into()) }
+        Ok(Index { fast: m[5] == b'f', ..Index::parse(&v)? })
     }
 }
 
@@ -1278,7 +1234,7 @@ pub fn pack(files: Vec<(String, Box<dyn Read + '_>)>, out: &mut dyn Write, size:
     let v = ix.write()?;
     ix.fast = fast;
     out.write_all(MAGIC)?;
-    out.write_all(if fast { b"6" } else { b"5" })?;
+    out.write_all(if fast { b"f" } else { b"m" })?;
     out.write_all(&(v.len() as u32).to_le_bytes())?;
     out.write_all(&hash(&v).to_le_bytes())?;
     out.write_all(&v)?;
@@ -1379,7 +1335,7 @@ impl Flow {
                 // byte 7 of an .xz names its checksum, 0 = none
                 let want = (self.check || !self.ix.fast || c.get(7) == Some(&0)).then_some(self.ix.blocks[i].2);
                 let units = &self.ix.units[self.start[i]..self.start[i + 1]];
-                block.bytes = unpack_block(&c, units, want, &self.ix, std::mem::take(&mut block.bytes), tick).map_err(|e| format!("block {i}: {e}"))?;
+                block.bytes = unpack_block(&c, units, want, self.ix.fast, std::mem::take(&mut block.bytes), tick).map_err(|e| format!("block {i}: {e}"))?;
                 Ok(Arc::new(block))
             });
             self.ready.lock().unwrap().0.insert(i, d);
@@ -1593,15 +1549,6 @@ mod tests {
             learn_plain(&mut v, to * 4194303.0, &a.0, &mut w, &mut w2, g);
             unsafe { wide::learn(&mut v_, to * 4194303.0, &a.0, &mut w_, &mut w2_, g) }
             assert!(v == v_ && w == w_ && w2 == w2_, "{i}");
-        }
-    }
-    /// Archives from the first versions are still read.
-    #[test]
-    fn old_archives() {
-        for arc in [&include_bytes!("../tests/old_max.midz")[..], include_bytes!("../tests/old_fast.midz")] {
-            let mut v = vec![];
-            Reader::new(arc, 0, 2).unwrap().read_to_end(&mut v).unwrap();
-            assert_eq!((v.len(), hash(&v)), (67238, 4689448489208279269));
         }
     }
 }

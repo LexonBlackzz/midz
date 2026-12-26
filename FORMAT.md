@@ -9,13 +9,12 @@ All numbers are little-endian. A *varint* is 7 bits per byte, lowest first; the 
 | Bytes | |
 |---|---|
 | 4 | `MIDZ` |
-| 1 | `6` = fast, `5` = max (ASCII digits) |
+| 1 | `1`, the version (an ASCII digit) |
+| 1 | `f` = fast, `m` = max |
 | 4 | size of the index |
 | 8 | hash of the index as stored (see below) |
 | | the index, an .xz stream |
 | | the blocks, one after another |
-
-Digits `1` to `4` are from early versions, with other blocks or another index. `midz` still reads them; extract and pack them again to use them elsewhere.
 
 ## Index
 

@@ -9,10 +9,13 @@ Compressed archive format for MIDI files, built for black MIDIs. Lossless for an
 | The Nuker 3 F3 | 4.24 GB | 5.95 MB | 3.19 MB | 2.17 MB |
 | The Nuker 2 - Final 1 | 1.14 GB | 4.17 MB | 2.33 MB | 1.82 MB |
 | Hypernova | 498 MB | 9.45 MB | 8.21 MB | 6.85 MB |
+| 100 black MIDIs in one archive | 10.1 GB | 61.9 MB* | 49.2 MB | 35.7 MB** |
 
 midz sizes are with `-b192`; the default `-b64` is 9-15% bigger on the last three, half as big again on Funky Stars, and needs less RAM. Every archive was decoded again and matched the original.
 
 \* The 7z as it was shared; the others are `7z -mx=9 -md=256m`.
+
+\** With the default `-b64`.
 
 By default midz is made to load fast: on a 13600KF, Funky Stars decodes in 2.5 s and the others in under half a second. Max is for archiving: Hypernova takes about half a minute to unpack, the others 5 to 15 seconds.
 
@@ -33,6 +36,8 @@ As a library, `midz::Reader::new(file, 0, threads)` gives a file's MIDI bytes as
 How it works: identical tracks are stored once, and the rest is cut into independent blocks. By default, long repeats of any length are cut out of each block, what is left is sorted (all times together, all keys, all velocities), and LZMA2 packs it (`src/fast.rs`). With `-m`, a MIDI parser predicts each event, such as which sounding notes are due to end, and a context-mixing coder stores only the surprises.
 
 Known weak spot: whole blocks are held in RAM while loading, one per thread. `Reader` with 2 or 3 threads is enough for fast archives.
+
+An archive can hold many files; tracks they have in common are stored once.
 
 The format may still change. It is meant for MIDIs only: on other data, zip and 7z do better.
 

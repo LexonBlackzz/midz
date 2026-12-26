@@ -103,10 +103,10 @@ def unpack(packed, size):
 class Midz:
     def __init__(self, path):
         self.f = open(path, "rb")
-        magic, kind, size, _hash = struct.unpack("<4scIQ", self.f.read(17))
-        if magic != b"MIDZ" or kind not in b"56":
+        magic, mode, size, _hash = struct.unpack("<5scIQ", self.f.read(18))
+        if magic != b"MIDZ1" or mode not in b"fm":
             raise ValueError("not a midz archive this can read")
-        self.fast = kind == b"6"
+        self.fast = mode == b"f"
         b, p = lzma.decompress(self.f.read(size)), 0
 
         def num():
@@ -121,7 +121,7 @@ class Midz:
 
         self.units = [divmod(num(), 2) for _ in range(num())]  # (length, continued)
         self.blocks, self.place = [], []  # block: (where in the archive, packed size, size); unit: (block, where in it)
-        at = 17 + size
+        at = 18 + size
         for i in range(num()):
             n, packed, _hash, inside = num(), num(), take(8), 0
             for length, _ in self.units[len(self.place):][:n]:
