@@ -27,6 +27,7 @@ pub const MOST: usize = 512; // and at most
 const INDEX: u64 = 16 << 20; // bytes in an index (a song of 142 GB has 120 KB)
 const ROOM: u64 = 4 << 30; // memory for the blocks unpacked at a time (but one always is),
 const KEPT: u64 = if cfg!(test) { 20_000 } else { 4 << 30 }; // and for those kept until a track comes again (a quarter of it in a `Reader`). More are unpacked again then.
+const BEHIND: usize = 16; // zeros behind each block, see `Piece::and_behind`
 const MINRUN: u32 = 12; // matched bytes needed before we bother coding a run
 const LONG: usize = 24; // bytes hashed by the long / short match finders
 const SHORT: usize = 8;
@@ -996,8 +997,13 @@ fn unpack_block(comp: &[u8], units: &[Unit], want: Option<u64>, fast: bool, mut 
         tick(len as u64);
         return if want.is_none_or(|h| hash(&raw) == h) { Ok(raw) } else { Err("block checksum mismatch".into()) };
     }
-    raw.clear();
-    raw.resize(len, 0);
+    if raw.capacity() < len + BEHIND {
+        raw = vec![0; len + BEHIND]; // (the system only gives the memory as it is filled)
+        raw.truncate(len);
+    } else {
+        raw.clear();
+        raw.resize(len, 0);
+    }
     let mut c = Codec::new(Ac::dec(comp));
     let mut p = 0;
     for &u in units {
@@ -1286,7 +1292,8 @@ impl Piece {
         self.from = (self.from + n).min(self.to);
         self
     }
-    /// It and what is behind it in the block, at most `n` bytes: for whoever reads a few at once.
+    /// It and what is behind it in the block, at most `n` bytes: for whoever reads a few at once. (Up to 16 are always
+    /// there: behind the last one are zeros.)
     pub fn and_behind(&self, n: usize) -> &[u8] { &self.block.bytes[self.from..(self.to + n).min(self.block.bytes.len())] }
 }
 impl std::ops::Deref for Piece {
@@ -1372,6 +1379,7 @@ impl Flow {
         let want = (self.check || !self.ix.fast || c.get(7) == Some(&0)).then_some(self.ix.blocks[i].2);
         let units = &self.ix.units[self.start[i]..self.start[i + 1]];
         block.bytes = unpack_block(c, units, want, self.ix.fast, std::mem::take(&mut block.bytes), tick).map_err(|e| format!("block {i}: {e}"))?;
+        block.bytes.extend([0; BEHIND]);
         Ok(Arc::new(block))
     }
     /// See which blocks are only kept until they are needed again. If that is too much memory, those needed the
