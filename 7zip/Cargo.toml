@@ -1,0 +1,15 @@
+# A plugin for 7-Zip (Windows, 64 bit), so it can list, test and extract .midz archives.
+# `cargo build --release` in this folder, then copy ../target/release/midz7z.dll into a folder "Formats" next to 7zFM.exe.
+[package]
+name = "midz7z"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-3-Clause"
+[lib]
+crate-type = ["cdylib"]
+[dependencies]
+midz = { path = ".." }
+
+[profile.release]
+lto = true
+codegen-units = 1
