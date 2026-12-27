@@ -4,9 +4,11 @@ A plugin that lets 7-Zip list, test and extract `.midz` archives, fast and max. 
 
 Without it, 7-Zip finds the .xz streams inside an archive and shows those instead. What it extracts then is not a MIDI.
 
-## Build it
+## Get it
 
-You need [Rust](https://rustup.rs) with the Visual Studio C++ build tools, which its installer offers. In PowerShell:
+Download [midz7z.dll](https://github.com/LexonBlackzz/midz/releases/download/latest/midz7z.dll) from the latest release.
+
+Or build it yourself. You need [Rust](https://rustup.rs) with the Visual Studio C++ build tools, which its installer offers. In PowerShell:
 
     git clone https://github.com/LexonBlackzz/midz
     cd midz\7zip
@@ -21,10 +23,10 @@ This makes `midz\target\release\midz7z.dll`.
 3. Make a folder named `Formats` in it, if there is none.
 4. Copy `midz7z.dll` into `Formats`. Windows asks for administrator rights.
 
-Or in PowerShell as administrator, from the `7zip` folder:
+Or in PowerShell as administrator, from the folder `midz7z.dll` is in:
 
     New-Item -ItemType Directory -Force "C:\Program Files\7-Zip\Formats"
-    Copy-Item ..\target\release\midz7z.dll "C:\Program Files\7-Zip\Formats"
+    Copy-Item midz7z.dll "C:\Program Files\7-Zip\Formats"
 
 ## Check that it works
 

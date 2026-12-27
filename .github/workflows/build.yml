@@ -37,10 +37,23 @@ jobs:
           ./out/${{ matrix.name }} x t.midz t
           cmp t/lib.rs src/lib.rs
           cmp t/README.md README.md
+      # The plugin for 7-Zip: can the 7-Zip on this machine unpack both kinds with it?
+      - if: runner.os == 'Windows'
+        run: |
+          (cd 7zip && cargo build --release --locked)
+          cp target/release/midz7z.dll out/
+          mkdir -p "/c/Program Files/7-Zip/Formats"
+          cp out/midz7z.dll "/c/Program Files/7-Zip/Formats/"
+          ./out/${{ matrix.name }} a fast.midz src/lib.rs README.md
+          for a in t fast; do
+            "/c/Program Files/7-Zip/7z.exe" x $a.midz -o7z-$a
+            cmp 7z-$a/lib.rs src/lib.rs
+            cmp 7z-$a/README.md README.md
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}
-          path: out/${{ matrix.name }}
+          path: out/*
   publish:
     needs: build
     # (always: GitHub sometimes has no Mac to spare, which cancels that job. The first step below checks that nothing else went wrong)
@@ -86,4 +99,4 @@ jobs:
           gh release delete latest --yes --cleanup-tag || true
           gh release create latest out/* --target "$GITHUB_SHA" --title "Build $n" --notes "$(git log -1 --format='%s')
 
-          Built automatically from ${GITHUB_SHA::7}. On Linux and Mac: \`chmod +x\` it first.$mac"
+          Built automatically from ${GITHUB_SHA::7}. On Linux and Mac: \`chmod +x\` it first. \`midz7z.dll\` is [for 7-Zip](https://github.com/$GH_REPO/blob/main/7zip/README.md).$mac"
