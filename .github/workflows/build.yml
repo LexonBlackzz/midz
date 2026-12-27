@@ -17,8 +17,6 @@ jobs:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
-    # (GitHub sometimes has no Mac to spare: the others are published without it then)
-    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     defaults:
       run:
         shell: bash
@@ -45,15 +43,24 @@ jobs:
           path: out/${{ matrix.name }}
   publish:
     needs: build
-    if: github.ref == 'refs/heads/main'
+    # (always: GitHub sometimes has no Mac to spare, which cancels that job. The first step below checks that nothing else went wrong)
+    if: always() && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     concurrency: publish
     permissions:
       contents: write
+      actions: read
+      checks: read
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
+      # Every build must have worked, except that there may have been no Mac to run on.
+      - run: |
+          ids=$(gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/jobs" --jq '.jobs[] | select(.name != "publish" and .conclusion != "success") | if .name == "midz-mac-arm64" then .id else error(.name + " did not succeed") end')
+          for id in $ids; do
+            gh api "repos/$GH_REPO/check-runs/$id/annotations" --jq '.[].message' | grep 'not acquired by Runner'
+          done
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -62,8 +69,21 @@ jobs:
           path: out
           merge-multiple: true
       - run: |
+          head=$(gh api "repos/$GH_REPO/commits/main" --jq .sha)
+          if [ "$head" != "$GITHUB_SHA" ]; then echo "main has moved on to $head: not published"; exit 0; fi
           n=$(git rev-list --count HEAD)
+          # Without a new Mac build, the last one is kept.
+          mac=
+          if [ ! -e out/midz-mac-arm64 ]; then
+            old=$(gh release view latest --json name,body,assets --jq 'select(any(.assets[]; .name == "midz-mac-arm64")) | (.body | capture("midz-mac-arm64 is still from (?<b>Build [0-9]+)").b) // .name' || true)
+            if [ -n "$old" ]; then
+              gh release download latest --pattern midz-mac-arm64 --dir out
+              mac=" GitHub had no Mac to spare: midz-mac-arm64 is still from $old."
+            else
+              mac=" GitHub had no Mac to spare: there is no Mac build this time."
+            fi
+          fi
           gh release delete latest --yes --cleanup-tag || true
           gh release create latest out/* --target "$GITHUB_SHA" --title "Build $n" --notes "$(git log -1 --format='%s')
 
-          Built automatically from ${GITHUB_SHA::7}. On Linux and Mac: \`chmod +x\` it first."
+          Built automatically from ${GITHUB_SHA::7}. On Linux and Mac: \`chmod +x\` it first.$mac"
