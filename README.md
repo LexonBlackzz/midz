@@ -33,6 +33,8 @@ As a library, `midz::Reader::new(file, 0, threads)` gives a file's MIDI bytes as
 
 **Other languages:** [FORMAT.md](FORMAT.md) has all you need to write your own reader for the default (fast) archives, and [examples/midz.py](examples/midz.py) is a small one in plain Python.
 
+**7-Zip:** with [this plugin](7zip/README.md), 7-Zip on Windows can open and extract `.midz` files too.
+
 How it works: identical tracks are stored once, and the rest is cut into independent blocks. By default, long repeats of any length are cut out of each block, what is left is sorted (all times together, all keys, all velocities), and LZMA2 packs it (`src/fast.rs`). With `-m`, a MIDI parser predicts each event, such as which sounding notes are due to end, and a context-mixing coder stores only the surprises.
 
 Known weak spot: whole blocks are held in RAM while loading, one per thread. `Reader` with 2 or 3 threads is enough for fast archives.
